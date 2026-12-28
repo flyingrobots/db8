@@ -75,6 +75,7 @@ Commands:
   provenance verify    verify a submission signature
   verify submit        record a verification verdict
   verify summary       show per-claim/per-submission aggregates
+  council <subcmd>     autonomous research council orchestration (init|state|next|packet|submit|publish|advance|synthesis|decide|ack|rex|archive|step)
 `);
 }
 
@@ -109,7 +110,8 @@ async function main() {
     'verify:submit': './commands/verify/submit.js',
     'verify:summary': './commands/verify/summary.js',
     'auth:challenge': './commands/auth/challenge.js',
-    'auth:verify': './commands/auth/verify.js'
+    'auth:verify': './commands/auth/verify.js',
+    council: './commands/council.js'
   };
 
   const key = subcmd && commandMap[`${cmd}:${subcmd}`] ? `${cmd}:${subcmd}` : cmd;
