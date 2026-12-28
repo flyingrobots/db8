@@ -1,8 +1,17 @@
 ---
-lastUpdated: 2026-10-29
+lastUpdated: 2026-12-28
 ---
 
 # Changelog
+
+## 2026-12-28 — Autonomous Research Council readiness and full containerization
+
+- **Signed Ed25519 (`EdDSA`) authentication and actor verification (#201, #210):** `/auth/verify` now mints EdDSA JWTs signed with `db8`'s persistent keypair instead of unsigned `alg: none` tokens. Bearer tokens are verified on every request and matched against claimed `room_id` and `participant_id`.
+- **Submission confidentiality and `FORCE ROW LEVEL SECURITY` (#208):** enabled `FORCE ROW LEVEL SECURITY` on sensitive tables and added `GET /rpc/submission.get`, returning `403 unpublished_submission_denied` when a non-author requests an unpublished submission.
+- **Journal verification core-hash binding and pinned `--pubkey` (#209):** `db8 journal verify` now recomputes `sha256(canonicalize(core))`, enforces an optional pinned `--pubkey`, and prints explicit failure reasons.
+- **Fail-closed reads and watcher hardening (#205, #214, #259):** configured-DB read outages return `503 database_unavailable`; `round_open_next` skips already-advanced rounds and respects council round budgets; `watcher.js` runs abandoned-barrier recovery before writing its own heartbeat.
+- **Full Docker containerization:** added `Dockerfile`, `.dockerignore`, and multi-service `docker-compose.yml` (`db`, `db-init`, `api`, `watcher`).
+- **Council protocol, Rex/Reader integration, and `db8 council` CLI:** added Postgres council tables (`council_packets`, `council_syntheses`, `council_decisions`, `council_events`, `council_dispatches`, `council_artifacts`), `moderator` role (mechanically barred from voting/verdicts/judge rulings), `/rpc/council.*` endpoints including deterministic `council.next`, `server/council/rex.js`, `server/council/reader.js`, `bin/commands/council.js`, and docs ([CouncilProtocol.md](docs/CouncilProtocol.md), [CouncilModerator.md](docs/CouncilModerator.md), [ADR-0006](docs/adr/0006-autonomous-research-council-architecture.md)).
 
 ## 2026-10-29 — Testing standards land on main
 

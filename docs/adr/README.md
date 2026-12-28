@@ -53,6 +53,7 @@ Status is one of **Proposed**, **Accepted**, **Superseded by ADR-NNNN**, or
 | [0003](0003-delete-historical-docs.md)                    | Delete stale documentation rather than archive it                  | Accepted |
 | [0004](0004-randomized-test-order.md)                     | Randomize test order by default, with a pinned seed                | Accepted |
 | [0005](0005-rescope-stale-issues-in-place.md)             | Re-scope stale issues in place rather than closing and refiling    | Accepted |
+| [0006](0006-autonomous-research-council-architecture.md)  | Autonomous research council architecture                           | Accepted |
 
 ## Owed
 
