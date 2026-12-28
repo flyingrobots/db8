@@ -58,7 +58,7 @@ const OUTAGE_SQLSTATE = /^(08...|53...|57P..|58...)$/;
  *   `unknown`.
  */
 export function databaseFailure(err, { wrote = true } = {}) {
-  if (err instanceof DatabaseUnavailableError) return err;
+  if (err instanceof DatabaseUnavailableError || err?.isDomainError) return err;
   const code = typeof err?.code === 'string' ? err.code : '';
   if (err?.severity && !OUTAGE_SQLSTATE.test(code) && !CONNECT_SQLSTATE.test(code)) return err;
   const neverSent =

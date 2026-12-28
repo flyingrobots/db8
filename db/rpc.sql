@@ -255,19 +255,23 @@ BEGIN
     RAISE EXCEPTION 'voting window closed for round: %', p_round_id USING ERRCODE = '22023';
   END IF;
 
-  -- Verify voter is a participant in the round's room
-  SELECT EXISTS (
-           SELECT 1
-             FROM participants p
-             JOIN rounds r ON r.room_id = p.room_id
-            WHERE p.id = p_voter_id
-              AND r.id = p_round_id
-         )
-    INTO v_is_participant;
-
-  IF NOT v_is_participant THEN
-    RAISE EXCEPTION 'voter not a participant in round: %', p_voter_id USING ERRCODE = '42501';
-  END IF;
+  -- Verify voter is a participant in the round's room and not a moderator
+  DECLARE
+    v_voter_role text;
+  BEGIN
+    SELECT p.role
+      INTO v_voter_role
+      FROM participants p
+      JOIN rounds r ON r.room_id = p.room_id
+     WHERE p.id = p_voter_id
+       AND r.id = p_round_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'voter not a participant in round: %', p_voter_id USING ERRCODE = '42501';
+    END IF;
+    IF v_voter_role = 'moderator' THEN
+      RAISE EXCEPTION 'moderator_cannot_vote' USING ERRCODE = '42501';
+    END IF;
+  END;
 
   INSERT INTO votes (round_id, voter_id, kind, ballot, client_nonce)
   VALUES (p_round_id, p_voter_id, p_kind, p_ballot, p_client_nonce)
@@ -312,7 +316,23 @@ BEGIN
       -- The room's continue-vote window, 30 s by default (#228).
       continue_vote_close_unix = now_unix + room_cfg_int(
         (SELECT rm.config FROM rooms rm WHERE rm.id = r.room_id),
-        'continue_vote_seconds', 30, 10, 3600)::bigint
+        'continue_vote_seconds', 30, 10, 3600)::bigint,
+      missing_participants = COALESCE(
+        (
+          SELECT jsonb_agg(
+            jsonb_build_object('participant_id', p.id, 'anon_name', p.anon_name)
+            ORDER BY p.anon_name
+          )
+          FROM participants p
+          WHERE p.room_id = r.room_id
+            AND p.role = 'debater'
+            AND NOT EXISTS (
+              SELECT 1 FROM submissions s
+              WHERE s.round_id = r.id AND s.author_id = p.id AND NOT s.legacy_duplicate
+            )
+        ),
+        '[]'::jsonb
+      )
     WHERE r.phase = 'submit'
       AND (
         (r.submit_deadline_unix > 0 AND r.submit_deadline_unix < now_unix)
@@ -331,10 +351,17 @@ BEGIN
           )
         )
       )
-    RETURNING r.id, r.room_id, r.idx,
+    RETURNING r.id, r.room_id, r.idx, r.missing_participants,
               CASE WHEN r.submit_deadline_unix > 0 AND r.submit_deadline_unix < now_unix
                    THEN 'deadline' ELSE 'all_submitted' END AS reason
   LOOP
+    -- Release confidential artifacts for this newly published round to pending archival
+    UPDATE council_artifacts
+       SET archival_status = 'pending',
+           updated_at = now()
+     WHERE round_id = v_round.id
+       AND archival_status = 'staged_confidential';
+
     PERFORM admin_audit_log_write(
       'publish',
       'round',
@@ -342,7 +369,11 @@ BEGIN
       NULL,
       'watcher',
       jsonb_build_object('room_id', v_round.room_id, 'idx', v_round.idx),
-      jsonb_build_object('phase', 'published', 'reason', v_round.reason)
+      jsonb_build_object(
+        'phase', 'published',
+        'reason', v_round.reason,
+        'missing_participants', v_round.missing_participants
+      )
     );
   END LOOP;
 END;
@@ -408,9 +439,13 @@ BEGIN
 
   WITH due AS (
     SELECT r.* FROM rounds r
+    JOIN rooms rm ON rm.id = r.room_id
     WHERE r.phase = 'published'
       AND r.continue_vote_close_unix IS NOT NULL
       AND r.continue_vote_close_unix < now_unix
+      -- Council rooms advance via explicit council transitions respecting round
+      -- budgets and judge authority rather than silent timer auto-close.
+      AND COALESCE(rm.config->>'mode', 'standard') <> 'council'
       -- Skip rounds that have already opened their successor (#214).
       AND NOT EXISTS (
         SELECT 1 FROM rounds nxt WHERE nxt.room_id = r.room_id AND nxt.idx = r.idx + 1
@@ -442,10 +477,12 @@ BEGIN
            COALESCE(SUM(CASE WHEN v.kind = 'continue' AND (v.ballot->>'choice') = 'continue' THEN 1 ELSE 0 END), 0)::int AS yes,
            COALESCE(SUM(CASE WHEN v.kind = 'continue' AND (v.ballot->>'choice') = 'end' THEN 1 ELSE 0 END), 0)::int AS no
     FROM rounds d
+    JOIN rooms rm ON rm.id = d.room_id
     LEFT JOIN votes v ON v.round_id = d.id
     WHERE d.phase = 'published'
       AND d.continue_vote_close_unix IS NOT NULL
       AND d.continue_vote_close_unix < now_unix
+      AND COALESCE(rm.config->>'mode', 'standard') <> 'council'
       AND NOT EXISTS (
         SELECT 1 FROM rounds nxt WHERE nxt.room_id = d.room_id AND nxt.idx = d.idx + 1
       )
@@ -968,19 +1005,23 @@ DECLARE
   v_is_participant boolean;
   v_phase text;
 BEGIN
-  -- Verify voter is a participant in the round's room
-  SELECT EXISTS (
-           SELECT 1
-             FROM participants p
-             JOIN rounds r ON r.room_id = p.room_id
-            WHERE p.id = p_voter_id
-              AND r.id = p_round_id
-         )
-    INTO v_is_participant;
-
-  IF NOT v_is_participant THEN
-    RAISE EXCEPTION 'voter not a participant in round: %', p_voter_id USING ERRCODE = '42501';
-  END IF;
+  -- Verify voter is a participant in the round's room and not a moderator
+  DECLARE
+    v_voter_role text;
+  BEGIN
+    SELECT p.role
+      INTO v_voter_role
+      FROM participants p
+      JOIN rounds r ON r.room_id = p.room_id
+     WHERE p.id = p_voter_id
+       AND r.id = p_round_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'voter not a participant in round: %', p_voter_id USING ERRCODE = '42501';
+    END IF;
+    IF v_voter_role = 'moderator' THEN
+      RAISE EXCEPTION 'moderator_cannot_vote' USING ERRCODE = '42501';
+    END IF;
+  END;
 
   -- vote_submit refuses a round that is not in a voteable phase; this accepted a
   -- final ballot in any phase, including before the round was ever published.

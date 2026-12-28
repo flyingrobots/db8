@@ -15,6 +15,7 @@ import { VoteService } from './services/VoteService.js';
 import { ScoringService } from './services/ScoringService.js';
 import { cors } from './cors.js';
 import { VerificationService } from './services/VerificationService.js';
+import { CouncilService } from './services/CouncilService.js';
 import {
   DatabaseUnavailableError,
   queryOrUnavailable,
@@ -32,6 +33,7 @@ import { createScoringRouter } from './routes/scoring.js';
 import { createVerificationRouter } from './routes/verification.js';
 import { createResearchRouter } from './routes/research.js';
 import { createEventsRouter } from './routes/events.js';
+import { createCouncilRouter } from './routes/council.js';
 
 const app = express();
 const config = loadConfig();
@@ -132,6 +134,7 @@ const verdictStore = createVerdictStore({
   submissionIndex: memSubmissionIndex
 });
 const verificationService = new VerificationService({ store: verdictStore });
+const councilService = new CouncilService({ dbRef, authService });
 
 const memIssuedNonces = new LRUMap(5000); // For server-issued nonces in memory mode
 
@@ -185,6 +188,7 @@ app.use(createVoteRouter(context));
 app.use(createAuthRouter(context));
 app.use(createScoringRouter(context));
 app.use(createVerificationRouter(context));
+app.use(createCouncilRouter({ councilService, requireDbInProduction }));
 
 const memResearchCache = new LRUMap(1000);
 const memResearchQuotas = new LRUMap(1000);
