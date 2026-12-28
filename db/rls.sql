@@ -4,20 +4,28 @@ alter table if exists rooms enable row level security;
 alter table if exists participants enable row level security;
 alter table if exists rounds enable row level security;
 alter table if exists submissions enable row level security;
+alter table if exists submissions force row level security;
 -- Every nonce and hash a submission was stored under (#237). No policy: only
 -- the owner and SECURITY DEFINER functions read it, so a hash cannot be
 -- compared against a guess while the round is still blind.
 alter table if exists submission_nonce_log enable row level security;
+alter table if exists submission_nonce_log force row level security;
 alter table if exists votes enable row level security;
 alter table if exists admin_audit_log enable row level security;
+alter table if exists admin_audit_log force row level security;
 alter table if exists submission_flags enable row level security;
 alter table if exists verification_verdicts enable row level security;
+alter table if exists verification_verdicts force row level security;
 alter table if exists final_votes enable row level security;
+alter table if exists final_votes force row level security;
 alter table if exists scores enable row level security;
+alter table if exists scores force row level security;
 alter table if exists reputation enable row level security;
 alter table if exists reputation_tag enable row level security;
 alter table if exists reputation_rounds_applied enable row level security;
+alter table if exists reputation_rounds_applied force row level security;
 alter table if exists score_nonces enable row level security;
+alter table if exists score_nonces force row level security;
 alter table if exists research_cache enable row level security;
 alter table if exists research_usage enable row level security;
 

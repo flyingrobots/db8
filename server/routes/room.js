@@ -7,9 +7,14 @@ export function createRoomRouter({ roomService, requireDbInProduction }) {
 
   // state
   router.get('/state', async (req, res) => {
-    const roomId = String(req.query.room_id || 'local');
-    const result = await roomService.getRoomState(roomId);
-    return res.json(result);
+    try {
+      const roomId = String(req.query.room_id || 'local');
+      const result = await roomService.getRoomState(roomId);
+      return res.json(result);
+    } catch (err) {
+      if (sendIfDatabaseUnavailable(res, err)) return;
+      return res.status(500).json({ ok: false, error: err?.message || String(err) });
+    }
   });
 
   // room.get: topic, status, config and seats

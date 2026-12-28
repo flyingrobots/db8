@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { queryOrUnavailable } from '../database-unavailable.js';
+import { DatabaseUnavailableError, queryOrUnavailable } from '../database-unavailable.js';
 
 /**
  * ScoringService handles judge scores and reputation.
@@ -37,51 +37,51 @@ export class ScoringService {
   }
 
   async getScores(roundId) {
+    if (this.dbRef.configured && !this.pool) {
+      throw new DatabaseUnavailableError('not_stored');
+    }
     if (this.pool) {
-      try {
-        const r = await this.pool.query('SELECT * FROM view_score_aggregates WHERE round_id = $1', [
-          roundId
-        ]);
-        return r.rows.map((row) => ({
-          ...row,
-          avg_e: Number(row.avg_e),
-          avg_r: Number(row.avg_r),
-          avg_c: Number(row.avg_c),
-          avg_v: Number(row.avg_v),
-          avg_y: Number(row.avg_y),
-          composite_score: Number(row.composite_score),
-          judge_count: Number(row.judge_count)
-        }));
-      } catch (err) {
-        console.error(
-          '[ScoringService] DB error (getScores), falling back to memory:',
-          err.message
-        );
-      }
+      const r = await queryOrUnavailable(
+        this.pool,
+        'SELECT * FROM view_score_aggregates WHERE round_id = $1',
+        [roundId],
+        { wrote: false }
+      );
+      return r.rows.map((row) => ({
+        ...row,
+        avg_e: Number(row.avg_e),
+        avg_r: Number(row.avg_r),
+        avg_c: Number(row.avg_c),
+        avg_v: Number(row.avg_v),
+        avg_y: Number(row.avg_y),
+        composite_score: Number(row.composite_score),
+        judge_count: Number(row.judge_count)
+      }));
     }
     return [];
   }
 
   async getReputation(participantId, tag = null) {
+    if (this.dbRef.configured && !this.pool) {
+      throw new DatabaseUnavailableError('not_stored');
+    }
     if (this.pool) {
-      try {
-        if (tag) {
-          const r = await this.pool.query(
-            'SELECT elo FROM reputation_tag WHERE participant_id = $1 AND tag = $2',
-            [participantId, tag]
-          );
-          return Number(r.rows[0]?.elo || 1200);
-        }
-        const r = await this.pool.query('SELECT elo FROM reputation WHERE participant_id = $1', [
-          participantId
-        ]);
-        return Number(r.rows[0]?.elo || 1200);
-      } catch (err) {
-        console.error(
-          '[ScoringService] DB error (getReputation), falling back to memory:',
-          err.message
+      if (tag) {
+        const r = await queryOrUnavailable(
+          this.pool,
+          'SELECT elo FROM reputation_tag WHERE participant_id = $1 AND tag = $2',
+          [participantId, tag],
+          { wrote: false }
         );
+        return Number(r.rows[0]?.elo || 1200);
       }
+      const r = await queryOrUnavailable(
+        this.pool,
+        'SELECT elo FROM reputation WHERE participant_id = $1',
+        [participantId],
+        { wrote: false }
+      );
+      return Number(r.rows[0]?.elo || 1200);
     }
     return 1200;
   }

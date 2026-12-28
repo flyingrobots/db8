@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { queryOrUnavailable } from '../database-unavailable.js';
+import { DatabaseUnavailableError, queryOrUnavailable } from '../database-unavailable.js';
 
 /**
  * RoomService handles room lifecycle, state aggregation, and in-memory fallback management.
@@ -33,34 +33,36 @@ export class RoomService {
    * getRoomState aggregates room data from DB or memory.
    */
   async getRoomState(roomId) {
+    if (this.dbRef.configured && !this.pool) {
+      throw new DatabaseUnavailableError('not_stored');
+    }
     if (this.pool) {
       try {
-        const roomRes = await this.pool
-          .query('SELECT * FROM view_current_round WHERE room_id = $1 ORDER BY idx DESC LIMIT 1', [
-            roomId
-          ])
-          .catch((e) => {
-            throw new Error(`view_current_round: ${e.message}`);
-          });
-        const tallyRes = await this.pool
-          .query('SELECT * FROM view_continue_tally WHERE room_id = $1', [roomId])
-          .catch((e) => {
-            throw new Error(`view_continue_tally: ${e.message}`);
-          });
+        const roomRes = await queryOrUnavailable(
+          this.pool,
+          'SELECT * FROM view_current_round WHERE room_id = $1 ORDER BY idx DESC LIMIT 1',
+          [roomId],
+          { wrote: false }
+        );
+        const tallyRes = await queryOrUnavailable(
+          this.pool,
+          'SELECT * FROM view_continue_tally WHERE room_id = $1',
+          [roomId],
+          { wrote: false }
+        );
         // round_id is selected so the row can be matched to the round being
         // reported. Without it this query cannot be scoped at all, and
         // view_final_tally groups by (round_id, room_id) — so a room with final
         // votes on more than one round served an arbitrary round's result.
-        const finalTallyRes = await this.pool
-          .query('SELECT round_id, approves, rejects FROM view_final_tally WHERE room_id = $1', [
-            roomId
-          ])
-          .catch((e) => {
-            throw new Error(`view_final_tally: ${e.message}`);
-          });
-        const submissionsRes = await this.pool
-          .query(
-            `select id,
+        const finalTallyRes = await queryOrUnavailable(
+          this.pool,
+          'SELECT round_id, approves, rejects FROM view_final_tally WHERE room_id = $1',
+          [roomId],
+          { wrote: false }
+        );
+        const submissionsRes = await queryOrUnavailable(
+          this.pool,
+          `select id,
                     round_id,
                     idx,
                     author_id,
@@ -73,16 +75,15 @@ export class RoomService {
                from submissions_with_flags_view
               where room_id = $1
               order by idx asc, submitted_at asc nulls last, id asc`,
-            [roomId]
-          )
-          .catch((e) => {
-            throw new Error(`submissions_with_flags_view: ${e.message}`);
-          });
-        const verifyRes = await this.pool
-          .query('SELECT * FROM verification_verdicts_view WHERE room_id = $1', [roomId])
-          .catch((e) => {
-            throw new Error(`verification_verdicts_view: ${e.message}`);
-          });
+          [roomId],
+          { wrote: false }
+        );
+        const verifyRes = await queryOrUnavailable(
+          this.pool,
+          'SELECT * FROM verification_verdicts_view WHERE room_id = $1',
+          [roomId],
+          { wrote: false }
+        );
 
         const roundRow = roomRes.rows[0];
         if (roundRow) {
@@ -129,6 +130,9 @@ export class RoomService {
           };
         }
       } catch (err) {
+        if (err instanceof DatabaseUnavailableError) {
+          throw err;
+        }
         console.error('[RoomService] DB error, falling back to memory:', err.message);
       }
     }
@@ -253,6 +257,9 @@ export class RoomService {
    * agent_10).
    */
   async getRoom(roomId) {
+    if (this.dbRef.configured && !this.pool) {
+      throw new Error('database_unavailable');
+    }
     let dbError = null;
     if (this.pool) {
       try {
@@ -261,9 +268,7 @@ export class RoomService {
           [roomId]
         );
         const row = roomRes.rows[0];
-        // No row is not proof the room is missing: one created in memory
-        // during an outage lives only there, so check memory before saying so.
-        if (!row) return this._memoryRoom(roomId);
+        if (!row) return this.dbRef.configured ? null : this._memoryRoom(roomId);
         const seatsRes = await this.pool.query(
           `SELECT id, anon_name, role FROM participants_view
             WHERE room_id = $1
@@ -278,6 +283,9 @@ export class RoomService {
           participants: seatsRes.rows
         };
       } catch (err) {
+        if (this.dbRef.configured) {
+          throw new Error('database_unavailable', { cause: err });
+        }
         console.error('[RoomService] DB error (getRoom), falling back to memory:', err.message);
         dbError = err;
       }

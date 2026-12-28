@@ -12,7 +12,12 @@ import {
 } from '../schemas.js';
 import canonicalizer from '../canonicalizer.js';
 import { sha256Hex, log } from '../utils.js';
-import { sendIfDatabaseUnavailable } from '../database-unavailable.js';
+import {
+  DatabaseUnavailableError,
+  queryOrUnavailable,
+  sendIfDatabaseUnavailable
+} from '../database-unavailable.js';
+import { assertActorMatches } from '../auth-tokens.js';
 
 export function createAuthRouter({ authService, rateLimitStub, requireDbInProduction, config }) {
   const router = express.Router();
@@ -68,6 +73,9 @@ export function createAuthRouter({ authService, rateLimitStub, requireDbInProduc
   router.post('/rpc/participant.fingerprint.set', requireDbInProduction, async (req, res) => {
     try {
       const input = ParticipantFingerprintSet.parse(req.body || {});
+      if (!assertActorMatches(req, res, { participantId: input.participant_id })) {
+        return;
+      }
       const fingerprint = await authService.setFingerprint(input.participant_id, {
         publicKeyB64: input.public_key_b64,
         fingerprint: input.fingerprint
@@ -235,15 +243,22 @@ export function createAuthRouter({ authService, rateLimitStub, requireDbInProduc
       if (!participantId || participantId === 'undefined')
         return res.status(400).json({ ok: false, error: 'missing_participant_id' });
 
+      if (authService.dbRef?.configured && !authService.pool) {
+        return sendIfDatabaseUnavailable(res, new DatabaseUnavailableError('not_stored'));
+      }
+
       if (authService.pool) {
         try {
-          const r = await authService.pool.query(
+          const r = await queryOrUnavailable(
+            authService.pool,
             'SELECT role FROM participants WHERE id = $1 AND room_id = $2',
-            [participantId, roomId]
+            [participantId, roomId],
+            { wrote: false }
           );
           if (r.rows[0]) return res.json({ ok: true, role: r.rows[0].role });
           return res.status(404).json({ ok: false, error: 'participant_not_found' });
         } catch (err) {
+          if (sendIfDatabaseUnavailable(res, err)) return;
           log.warn('participant.get db error', { error: err.message });
         }
       }
@@ -251,6 +266,7 @@ export function createAuthRouter({ authService, rateLimitStub, requireDbInProduc
       if (participantId.startsWith('judge-')) return res.json({ ok: true, role: 'judge' });
       return res.json({ ok: true, role: 'debater' });
     } catch (err) {
+      if (sendIfDatabaseUnavailable(res, err)) return;
       return res.status(500).json({ ok: false, error: err.message });
     }
   });

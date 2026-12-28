@@ -6,15 +6,17 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { queryOrUnavailable } from '../database-unavailable.js';
+import { mintAuthToken } from '../auth-tokens.js';
 
 const execFileP = promisify(execFile);
 
 export class AuthService {
-  constructor({ dbRef, memAuthChallenges, memParticipantFingerprints, config }) {
+  constructor({ dbRef, memAuthChallenges, memParticipantFingerprints, config, signingKeys }) {
     this.dbRef = dbRef;
     this.memAuthChallenges = memAuthChallenges;
     this.memParticipantFingerprints = memParticipantFingerprints;
     this.config = config;
+    this.signingKeys = signingKeys;
   }
 
   get pool() {
@@ -63,12 +65,14 @@ export class AuthService {
     const fpHex = crypto.createHash('sha256').update(pubDer).digest('hex');
     const fingerprint = `sha256:${fpHex}`;
 
+    let role = 'debater';
     if (this.pool) {
       const r = await this.pool.query(
-        'SELECT ssh_fingerprint FROM participants_view WHERE id = $1 AND room_id = $2 LIMIT 1',
+        'SELECT role, ssh_fingerprint FROM participants_view WHERE id = $1 AND room_id = $2 LIMIT 1',
         [participant_id, room_id]
       );
       if (!r.rows[0]) throw new Error('participant_not_found_in_room');
+      role = r.rows[0].role || 'debater';
       const storedFp = String(r.rows[0].ssh_fingerprint || '').trim();
       if (storedFp) {
         const expected = storedFp.toLowerCase().startsWith('sha256:')
@@ -89,18 +93,19 @@ export class AuthService {
     }
 
     this.memAuthChallenges.delete(nonce);
-    const expiresAt = Math.floor(Date.now() / 1000) + 3600;
-    const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
-    const payload = Buffer.from(
-      JSON.stringify({ room_id, participant_id, exp: expiresAt })
-    ).toString('base64url');
+    const { jwt, expires_at: expiresAt } = this.issueToken({ room_id, participant_id, role });
     return {
       ok: true,
-      jwt: `${header}.${payload}.sig`,
+      jwt,
       room_id,
       participant_id,
+      role,
       expires_at: expiresAt
     };
+  }
+
+  issueToken({ room_id, participant_id, role = 'debater', ttlSec = 3600 }) {
+    return mintAuthToken({ room_id, participant_id, role, ttlSec }, this.signingKeys);
   }
 
   async setFingerprint(participantId, { publicKeyB64, fingerprint }) {

@@ -5,6 +5,7 @@ import { rateLimitStub } from './mw/rate-limit.js';
 import { log, getPersistentSigningKeys, LRUMap } from './utils.js';
 import { loadConfig } from './config/config-builder.js';
 import { createSigner, buildJournalCore, finalizeJournal } from './journal.js';
+import { createAuthMiddleware } from './auth-tokens.js';
 
 // Services
 import { SubmissionService } from './services/SubmissionService.js';
@@ -34,9 +35,16 @@ import { createEventsRouter } from './routes/events.js';
 
 const app = express();
 const config = loadConfig();
+const signingKeys = getPersistentSigningKeys();
 app.use(cors({ origins: config.allowedOrigins }));
-app.use(express.json());
+app.use(express.json({ limit: '5mb' }));
 app.use(rateLimitStub({ enforce: true }));
+app.use(
+  createAuthMiddleware({
+    signingKeys,
+    enforceAuth: () => process.env.ENFORCE_AUTH === '1' || process.env.ENFORCE_AUTH === 'true'
+  })
+);
 app.use(express.static('public'));
 
 // Global DB Ref to allow swapping (test support). `configured` records that a
@@ -100,7 +108,8 @@ const authService = new AuthService({
   dbRef,
   memAuthChallenges,
   memParticipantFingerprints,
-  config
+  config,
+  signingKeys
 });
 const roomService = new RoomService({
   dbRef,
@@ -232,7 +241,7 @@ app.post('/rpc/nonce.issue', requireDbInProduction, async (req, res) => {
   }
 });
 
-const signer = createSigner({ ...getPersistentSigningKeys(), canonMode: config.canonMode });
+const signer = createSigner({ ...signingKeys, canonMode: config.canonMode });
 
 async function buildLatestJournalWrapper(roomId) {
   const state = await roomService.getRoomState(roomId);
@@ -264,5 +273,12 @@ app.use(
 export default app;
 
 if (config.nodeEnv !== 'test' && import.meta.url === `file://${process.argv[1]}`) {
-  app.listen(config.port, () => console.error(`rpc listening on ${config.port}`));
+  const srv = app.listen(config.port, () => console.error(`rpc listening on ${config.port}`));
+  const shutdown = async () => {
+    srv.close(() => {});
+    await dbRef.pool?.end?.().catch(() => {});
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }

@@ -1,6 +1,7 @@
 import express from 'express';
 import { VerifySubmit } from '../schemas.js';
 import { sendIfDatabaseUnavailable } from '../database-unavailable.js';
+import { assertActorMatches } from '../auth-tokens.js';
 
 export function createVerificationRouter({ verificationService, requireDbInProduction }) {
   const router = express.Router();
@@ -9,6 +10,9 @@ export function createVerificationRouter({ verificationService, requireDbInProdu
   router.post('/rpc/verify.submit', requireDbInProduction, async (req, res) => {
     try {
       const input = VerifySubmit.parse(req.body);
+      if (!assertActorMatches(req, res, { participantId: input.reporter_id })) {
+        return;
+      }
       const result = await verificationService.submitVerdict(input);
       return res.json({ ok: true, ...result });
     } catch (err) {
