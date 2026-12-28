@@ -55,6 +55,8 @@ describe('Rex & Reader unit contract checks', () => {
         };
       }
       if (args[0] === 'block' && args[1] === 'inspect') {
+        expect(args).toContain('-s');
+        expect(args).toContain('session:1111');
         return {
           ok: true,
           code: 0,
@@ -204,7 +206,7 @@ describeDb('Rex dispatch, Reader archival fault injection, and db8 council CLI (
     const sentCalls = [];
     const fakeRex = async (args) => {
       if (args[0] === 'block' && args[1] === 'inspect') {
-        if (args[2] === 'block:online') {
+        if (args.includes('block:online')) {
           return {
             ok: true,
             code: 0,

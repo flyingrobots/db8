@@ -89,7 +89,10 @@ export async function inspectRexBinding(
   let windowId = null;
 
   if (rex_pane_id) {
-    const bRes = await runCmd(['block', 'inspect', rex_pane_id, '--json']);
+    const inspectArgs = ['block', 'inspect'];
+    if (sessionId) inspectArgs.push('-s', sessionId);
+    inspectArgs.push(rex_pane_id, '--json');
+    const bRes = await runCmd(inspectArgs);
     if (!bRes.ok) {
       return {
         ok: false,
@@ -179,13 +182,16 @@ export async function writeCouncilBundle({ workDir, roomId, state, packetText })
  * unpublished content or relying on terminal history as transport).
  */
 export async function sendRexNotice(
-  { blockId, message, submitEnter = true },
+  { sessionId, blockId, message, submitEnter = true },
   { runCmd = defaultRexRunner } = {}
 ) {
   if (!blockId) {
     return { ok: false, status: 'disconnected', error: 'missing_block_id' };
   }
-  const sendRes = await runCmd(['send', '-b', blockId, '--', message]);
+  const sendArgs = ['send'];
+  if (sessionId) sendArgs.push('-s', sessionId);
+  sendArgs.push('-b', blockId, '--', message);
+  const sendRes = await runCmd(sendArgs);
   if (!sendRes.ok) {
     const errText = sendRes.stderr.trim() || 'rex send failed';
     const disconnected = /not found|no such|closed|unknown block|unknown session/i.test(errText);
@@ -196,7 +202,10 @@ export async function sendRexNotice(
     };
   }
   if (submitEnter) {
-    const keyRes = await runCmd(['send-key', '-b', blockId, 'enter']);
+    const keyArgs = ['send-key'];
+    if (sessionId) keyArgs.push('-s', sessionId);
+    keyArgs.push('-b', blockId, 'enter');
+    const keyRes = await runCmd(keyArgs);
     if (!keyRes.ok) {
       return {
         ok: false,
@@ -302,7 +311,10 @@ export async function dispatchCouncilNotice({
     const notice = `[DB8-COUNCIL kind=${dispatchKind} room=${roomId} round=${current.idx} round_id=${current.round_id} key=${idempotencyKey} deadline=${deadlineIso} bundle=${fileRef}] Inspect via: db8 council state --room ${roomId} --json ; acknowledge via: db8 council ack --room ${roomId} --key ${idempotencyKey}`;
     const payloadSha256 = sha256Hex(notice);
 
-    const sendRes = await sendRexNotice({ blockId: inspect.block_id, message: notice }, { runCmd });
+    const sendRes = await sendRexNotice(
+      { sessionId: inspect.session_id, blockId: inspect.block_id, message: notice },
+      { runCmd }
+    );
     await apiFetch('/rpc/council.dispatch.record', {
       room_id: roomId,
       round_id: current.round_id,
