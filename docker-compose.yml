@@ -1,13 +1,78 @@
 services:
   db:
     image: quay.io/tembo/pg16-pgmq@sha256:7f80d046257d585d1af9d19cf28bd355a4b854b0a7d643c02ebbe6b84457868a
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_PASSWORD: test
-      POSTGRES_DB: db8_test
-    ports: ["54329:5432"]
+      POSTGRES_PASSWORD: ${DB8_PG_PASSWORD:-test}
+      POSTGRES_DB: ${DB8_PG_DB:-db8}
+    ports:
+      - "127.0.0.1:${DB8_PG_PORT:-54329}:5432"
+    volumes:
+      - db8_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d db8_test"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ${DB8_PG_DB:-db8}"]
       interval: 5s
       timeout: 3s
       retries: 10
+
+  db-init:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:${DB8_PG_PASSWORD:-test}@db:5432/${DB8_PG_DB:-db8}
+    command: ["node", "scripts/prepare-db.js"]
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "3000"
+      DATABASE_URL: postgresql://postgres:${DB8_PG_PASSWORD:-test}@db:5432/${DB8_PG_DB:-db8}
+      CANON_MODE: ${CANON_MODE:-jcs}
+      ENFORCE_AUTH: ${ENFORCE_AUTH:-0}
+      SIGNING_PRIVATE_KEY_PATH: /var/lib/db8/keys/db8_signing_key
+      SIGNING_PUBLIC_KEY_PATH: /var/lib/db8/keys/db8_signing_key.pub
+    ports:
+      - "127.0.0.1:${DB8_PORT:-3000}:3000"
+    volumes:
+      - db8_keys:/var/lib/db8/keys
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  watcher:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: postgresql://postgres:${DB8_PG_PASSWORD:-test}@db:5432/${DB8_PG_DB:-db8}
+      CANON_MODE: ${CANON_MODE:-jcs}
+      SIGNING_PRIVATE_KEY_PATH: /var/lib/db8/keys/db8_signing_key
+      SIGNING_PUBLIC_KEY_PATH: /var/lib/db8/keys/db8_signing_key.pub
+    volumes:
+      - db8_keys:/var/lib/db8/keys
+    command: ["node", "server/watcher.js"]
+
+volumes:
+  db8_pgdata:
+  db8_keys:

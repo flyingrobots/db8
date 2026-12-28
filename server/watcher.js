@@ -19,12 +19,9 @@ export async function runTick(pool) {
 
   log.info('watcher tick', { watcher_id: WATCHER_ID });
 
-  // M7: Signal liveness
-  await pool.query('select orchestrator_heartbeat($1)', [WATCHER_ID]).catch((err) => {
-    log.error('heartbeat failed', { error: err.message });
-  });
-
-  // M7: Periodically attempt recovery of abandoned barriers (every 30s)
+  // M7: Periodically attempt recovery of abandoned barriers BEFORE recording
+  // this watcher's heartbeat, otherwise the heartbeat we just wrote always
+  // hides a dead predecessor (#205).
   const now = Date.now();
   if (now - _lastRecovery > 30_000) {
     _lastRecovery = now;
@@ -37,6 +34,11 @@ export async function runTick(pool) {
       log.error('recovery failed', { error: err.message });
     }
   }
+
+  // M7: Signal liveness
+  await pool.query('select orchestrator_heartbeat($1)', [WATCHER_ID]).catch((err) => {
+    log.error('heartbeat failed', { error: err.message });
+  });
 
   // Flip due submit→published, then open next rounds for winners
   await pool
@@ -84,8 +86,10 @@ export function startWatcher({ databaseUrl, intervalMs = 1000 } = {}) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const url = process.env.DATABASE_URL || '';
   const { stop } = startWatcher({ databaseUrl: url, intervalMs: 1000 });
-  process.on('SIGINT', async () => {
+  const shutdown = async () => {
     await stop();
     process.exit(0);
-  });
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }

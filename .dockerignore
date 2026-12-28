@@ -1,0 +1,12 @@
+.git
+.github
+.githooks
+node_modules
+web/node_modules
+web/.next
+web/test-results
+web/playwright-report
+.db8_signing_key
+.db8_signing_key.pub
+.tmp.*
+*.log

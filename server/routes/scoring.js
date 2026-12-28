@@ -27,6 +27,7 @@ export function createScoringRouter({ scoringService, requireDbInProduction }) {
       const rows = await scoringService.getScores(input.round_id);
       return res.json({ ok: true, rows });
     } catch (err) {
+      if (sendIfDatabaseUnavailable(res, err)) return;
       console.error('[scores.get] error:', err);
       return res.status(400).json({ ok: false, error: err?.message || String(err) });
     }
@@ -39,6 +40,7 @@ export function createScoringRouter({ scoringService, requireDbInProduction }) {
       const elo = await scoringService.getReputation(input.participant_id, input.tag);
       return res.json({ ok: true, elo, tag: input.tag });
     } catch (err) {
+      if (sendIfDatabaseUnavailable(res, err)) return;
       console.error('[reputation.get] error:', err);
       return res.status(400).json({ ok: false, error: err?.message || String(err) });
     }

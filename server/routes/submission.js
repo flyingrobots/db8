@@ -2,6 +2,7 @@ import express from 'express';
 import { SubmissionIn, SubmissionFlag } from '../schemas.js';
 import { validateTerm } from '../claims/terms.js';
 import { queryOrUnavailable, sendIfDatabaseUnavailable } from '../database-unavailable.js';
+import { assertActorMatches } from '../auth-tokens.js';
 
 // Runs against the *raw* body, before SubmissionIn.parse.
 //
@@ -41,6 +42,11 @@ export function createSubmissionRouter({ submissionService, requireDbInProductio
       }
 
       const input = SubmissionIn.parse(req.body);
+      if (
+        !assertActorMatches(req, res, { roomId: input.room_id, participantId: input.author_id })
+      ) {
+        return;
+      }
       const result = await submissionService.create(input, { forceDlq: req.body._force_dlq });
       return res.json({ ok: true, ...result });
     } catch (err) {
@@ -67,10 +73,43 @@ export function createSubmissionRouter({ submissionService, requireDbInProductio
     }
   });
 
+  // submission.get — enforces submission confidentiality before publication (#208)
+  router.get('/rpc/submission.get', requireDbInProduction, async (req, res) => {
+    try {
+      const submissionId = String(req.query.submission_id || '');
+      const roomId = req.query.room_id ? String(req.query.room_id) : undefined;
+      if (!submissionId) {
+        return res.status(400).json({ ok: false, error: 'missing_submission_id' });
+      }
+      const result = await submissionService.getById({
+        submissionId,
+        roomId,
+        requester: req.auth
+      });
+      if (!result) {
+        return res.status(404).json({ ok: false, error: 'submission_not_found' });
+      }
+      return res.json({ ok: true, submission: result });
+    } catch (err) {
+      if (sendIfDatabaseUnavailable(res, err)) return;
+      if (err?.message === 'unpublished_submission_denied') {
+        return res.status(403).json({
+          ok: false,
+          error: 'unpublished_submission_denied',
+          message: 'Unpublished submissions cannot be accessed by competing participants.'
+        });
+      }
+      return res.status(400).json({ ok: false, error: err?.message || String(err) });
+    }
+  });
+
   // submission.flag
   router.post('/rpc/submission.flag', requireDbInProduction, async (req, res) => {
     try {
       const input = SubmissionFlag.parse(req.body);
+      if (!assertActorMatches(req, res, { participantId: input.reporter_id })) {
+        return;
+      }
       const db = submissionService.db;
       if (db) {
         const r = await queryOrUnavailable(

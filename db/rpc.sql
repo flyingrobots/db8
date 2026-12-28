@@ -411,6 +411,10 @@ BEGIN
     WHERE r.phase = 'published'
       AND r.continue_vote_close_unix IS NOT NULL
       AND r.continue_vote_close_unix < now_unix
+      -- Skip rounds that have already opened their successor (#214).
+      AND NOT EXISTS (
+        SELECT 1 FROM rounds nxt WHERE nxt.room_id = r.room_id AND nxt.idx = r.idx + 1
+      )
   ), tallied AS (
     SELECT d.room_id,
            d.id AS round_id,
@@ -442,6 +446,9 @@ BEGIN
     WHERE d.phase = 'published'
       AND d.continue_vote_close_unix IS NOT NULL
       AND d.continue_vote_close_unix < now_unix
+      AND NOT EXISTS (
+        SELECT 1 FROM rounds nxt WHERE nxt.room_id = d.room_id AND nxt.idx = d.idx + 1
+      )
     GROUP BY d.room_id, d.id, d.idx
   ), winners AS (
     INSERT INTO rounds (room_id, idx, phase, submit_deadline_unix)
@@ -1298,26 +1305,29 @@ BEGIN
 END;
 $$;
 
--- recover_abandoned_barrier: cleanup rounds stuck in submit if orchestrator died
+-- recover_abandoned_barrier: cleanup rounds stuck in submit if orchestrator died (#205)
 CREATE OR REPLACE FUNCTION recover_abandoned_barrier(
   p_timeout_seconds integer DEFAULT 60
 ) RETURNS integer
 LANGUAGE plpgsql
 AS $$
 DECLARE
-  v_count integer := 0;
+  v_before integer := 0;
+  v_after integer := 0;
 BEGIN
-  -- If no active heartbeats in the last X seconds, assume orchestrator died
+  -- If no active heartbeats in the last X seconds, assume orchestrator died.
+  -- Callers must invoke this BEFORE recording their own heartbeat so a fresh
+  -- watcher can actually detect and recover from a dead predecessor.
   IF NOT EXISTS (
-    SELECT 1 FROM orchestrator_heartbeat 
+    SELECT 1 FROM orchestrator_heartbeat
     WHERE last_seen_at > now() - (p_timeout_seconds * interval '1 second')
   ) THEN
-    -- CONCEPTUAL: In a real system, we'd take over or force a flip.
-    -- For db8 M7, we'll force-publish due rounds that were abandoned.
+    SELECT count(*)::int INTO v_before FROM rounds WHERE phase = 'submit';
     PERFORM round_publish_due();
-    GET DIAGNOSTICS v_count = ROW_COUNT;
+    SELECT count(*)::int INTO v_after FROM rounds WHERE phase = 'submit';
+    RETURN GREATEST(0, v_before - v_after);
   END IF;
-  RETURN v_count;
+  RETURN 0;
 END;
 $$;
 

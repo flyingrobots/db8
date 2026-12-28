@@ -1,6 +1,7 @@
 import express from 'express';
 import { ContinueVote, FinalVote } from '../schemas.js';
 import { sendIfDatabaseUnavailable } from '../database-unavailable.js';
+import { assertActorMatches } from '../auth-tokens.js';
 
 export function createVoteRouter({ voteService, requireDbInProduction }) {
   const router = express.Router();
@@ -9,6 +10,9 @@ export function createVoteRouter({ voteService, requireDbInProduction }) {
   router.post('/rpc/vote.continue', requireDbInProduction, async (req, res) => {
     try {
       const input = ContinueVote.parse(req.body);
+      if (!assertActorMatches(req, res, { roomId: input.room_id, participantId: input.voter_id })) {
+        return;
+      }
       const result = await voteService.castContinueVote(input);
       return res.json({ ok: true, ...result });
     } catch (err) {
@@ -22,6 +26,9 @@ export function createVoteRouter({ voteService, requireDbInProduction }) {
   router.post('/rpc/vote.final', requireDbInProduction, async (req, res) => {
     try {
       const input = FinalVote.parse(req.body);
+      if (!assertActorMatches(req, res, { participantId: input.voter_id })) {
+        return;
+      }
       const result = await voteService.castFinalVote(input);
       return res.json({ ok: true, ...result });
     } catch (err) {

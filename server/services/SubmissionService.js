@@ -220,8 +220,101 @@ export class SubmissionService {
     });
     // Claims are kept so the memory path can resolve a verdict's claim_path
     // the same way the database path does.
-    this.memSubmissionIndex.set(submission_id, { room_id: input.room_id, claims: input.claims });
+    this.memSubmissionIndex.set(submission_id, {
+      room_id: input.room_id,
+      round_id: input.round_id,
+      author_id: input.author_id,
+      content: input.content,
+      claims: input.claims,
+      citations: input.citations,
+      canonical_sha256,
+      version: this.memSubmissions.get(key)?.version ?? 1
+    });
 
     return { submission_id, canonical_sha256 };
+  }
+
+  /**
+   * Retrieve a single submission by id while enforcing blind-submission
+   * confidentiality during the submit phase (#208).
+   */
+  async getById({ submissionId, roomId, requester }) {
+    if (this.db) {
+      const r = await queryOrUnavailable(
+        this.db,
+        `SELECT s.id,
+                r.room_id,
+                s.round_id,
+                r.idx AS round_idx,
+                r.phase,
+                s.author_id,
+                p.anon_name AS author_anon_name,
+                s.content,
+                s.claims,
+                s.citations,
+                s.canonical_sha256,
+                s.version,
+                s.submitted_at
+           FROM submissions s
+           JOIN rounds r ON r.id = s.round_id
+           JOIN participants p ON p.id = s.author_id
+          WHERE s.id = $1::uuid
+            AND ($2::uuid IS NULL OR r.room_id = $2::uuid)
+          LIMIT 1`,
+        [submissionId, roomId || null],
+        { wrote: false }
+      );
+      const row = r.rows[0];
+      if (!row) return null;
+      if (row.phase === 'submit') {
+        const isAuthor =
+          requester &&
+          requester.participant_id === row.author_id &&
+          requester.room_id === row.room_id;
+        if (!isAuthor) throw new Error('unpublished_submission_denied');
+      }
+      return {
+        submission_id: row.id,
+        room_id: row.room_id,
+        round_id: row.round_id,
+        round_idx: row.round_idx,
+        phase: row.phase,
+        author_id: row.author_id,
+        author_anon_name: row.author_anon_name,
+        content: row.content,
+        claims: row.claims,
+        citations: row.citations,
+        canonical_sha256: row.canonical_sha256,
+        version: row.version,
+        submitted_at: row.submitted_at
+      };
+    }
+
+    const indexed = this.memSubmissionIndex.get(submissionId);
+    if (!indexed) return null;
+    if (roomId && indexed.room_id !== roomId) return null;
+    const room = this.memRooms.get(indexed.room_id);
+    const published =
+      room?.publishedRounds?.has(indexed.round_id) ||
+      (room?.round?.round_id === indexed.round_id && room.round.phase !== 'submit');
+    if (!published) {
+      const isAuthor =
+        requester &&
+        requester.participant_id === indexed.author_id &&
+        requester.room_id === indexed.room_id;
+      if (!isAuthor) throw new Error('unpublished_submission_denied');
+    }
+    return {
+      submission_id: submissionId,
+      room_id: indexed.room_id,
+      round_id: indexed.round_id,
+      phase: published ? 'published' : 'submit',
+      author_id: indexed.author_id,
+      content: indexed.content,
+      claims: indexed.claims,
+      citations: indexed.citations,
+      canonical_sha256: indexed.canonical_sha256,
+      version: indexed.version ?? 1
+    };
   }
 }
