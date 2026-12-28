@@ -30,6 +30,8 @@ CREATE OR REPLACE FUNCTION room_create(
   p_client_nonce text DEFAULT NULL
 ) RETURNS uuid
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_room_id uuid;
@@ -119,6 +121,8 @@ CREATE OR REPLACE FUNCTION submission_upsert(
   p_client_nonce text
 ) RETURNS uuid
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_id uuid;
@@ -221,6 +225,8 @@ CREATE OR REPLACE FUNCTION vote_submit(
   p_client_nonce text
 ) RETURNS uuid
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_id uuid;
@@ -300,6 +306,8 @@ $$;
 -- Minimal round ops — safe no-ops if no matching rows
 CREATE OR REPLACE FUNCTION round_publish_due() RETURNS void
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE 
   now_unix bigint := extract(epoch from now())::bigint;
@@ -421,6 +429,8 @@ $$;
 
 CREATE OR REPLACE FUNCTION round_open_next() RETURNS void
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE 
   now_unix bigint := extract(epoch from now())::bigint;
@@ -668,14 +678,16 @@ CREATE OR REPLACE VIEW view_final_tally AS
   JOIN rounds r ON r.id = f.round_id
   GROUP BY f.round_id, r.room_id;
 
--- Harden views to avoid qual pushdown across RLS boundaries
-ALTER VIEW submissions_view SET (security_barrier = true);
-ALTER VIEW votes_view SET (security_barrier = true);
-ALTER VIEW participants_view SET (security_barrier = true);
-ALTER VIEW rooms_view SET (security_barrier = true);
-ALTER VIEW rounds_view SET (security_barrier = true);
-ALTER VIEW submissions_with_flags_view SET (security_barrier = true);
-ALTER VIEW view_final_tally SET (security_barrier = true);
+-- Harden views to enforce caller RLS (security_invoker) and prevent qual pushdown (security_barrier)
+ALTER VIEW view_current_round SET (security_invoker = true, security_barrier = true);
+ALTER VIEW view_continue_tally SET (security_invoker = true, security_barrier = true);
+ALTER VIEW submissions_view SET (security_invoker = true, security_barrier = true);
+ALTER VIEW votes_view SET (security_invoker = true, security_barrier = true);
+ALTER VIEW participants_view SET (security_invoker = true, security_barrier = true);
+ALTER VIEW rooms_view SET (security_invoker = true, security_barrier = true);
+ALTER VIEW rounds_view SET (security_invoker = true, security_barrier = true);
+ALTER VIEW submissions_with_flags_view SET (security_invoker = true, security_barrier = true);
+ALTER VIEW view_final_tally SET (security_invoker = true, security_barrier = true);
 
 -- Notify function
 CREATE OR REPLACE FUNCTION notify_rounds_change() RETURNS trigger AS $fn$
@@ -937,6 +949,8 @@ CREATE OR REPLACE FUNCTION submission_claim_term(
 ) RETURNS jsonb
 LANGUAGE sql
 STABLE
+SECURITY DEFINER
+SET search_path = public
 AS $$
   SELECT c->'term'
     FROM submissions s
@@ -950,7 +964,7 @@ CREATE OR REPLACE VIEW verification_verdicts_view AS
   SELECT v.id, r.room_id, v.round_id, v.submission_id, v.reporter_id, v.claim_id, v.verdict, v.rationale, v.created_at, v.claim_path
   FROM verification_verdicts v
   JOIN rounds r ON r.id = v.round_id;
-ALTER VIEW verification_verdicts_view SET (security_barrier = true);
+ALTER VIEW verification_verdicts_view SET (security_invoker = true, security_barrier = true);
 
 -- verify_summary: aggregated verdict counts per submission and claim within a round
 -- The return type gains claim_path, and CREATE OR REPLACE cannot change a
@@ -1154,7 +1168,7 @@ CREATE OR REPLACE VIEW view_score_aggregates AS
   FROM scores
   GROUP BY round_id, participant_id;
 
-ALTER VIEW view_score_aggregates SET (security_barrier = true);
+ALTER VIEW view_score_aggregates SET (security_invoker = true, security_barrier = true);
 
 -- reputation_update_round: deterministic Elo update for a completed round
 CREATE OR REPLACE FUNCTION reputation_update_round(
@@ -1318,7 +1332,7 @@ CREATE OR REPLACE VIEW view_unsigned_published_rounds AS
   FROM pub p
   LEFT JOIN view_continue_tally t ON t.room_id = p.room_id AND t.round_id = p.round_id;
 
-ALTER VIEW view_unsigned_published_rounds SET (security_barrier = true);
+ALTER VIEW view_unsigned_published_rounds SET (security_invoker = true, security_barrier = true);
 
 -- dlq_push: push a failed payload to the DLQ
 CREATE OR REPLACE FUNCTION dlq_push(
@@ -1338,6 +1352,8 @@ CREATE OR REPLACE FUNCTION orchestrator_heartbeat(
   p_id text
 ) RETURNS void
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 BEGIN
   INSERT INTO orchestrator_heartbeat (id, last_seen_at)
@@ -1351,6 +1367,8 @@ CREATE OR REPLACE FUNCTION recover_abandoned_barrier(
   p_timeout_seconds integer DEFAULT 60
 ) RETURNS integer
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
 DECLARE
   v_before integer := 0;
@@ -1413,5 +1431,234 @@ BEGIN
   );
 
   RETURN v_count;
+END;
+$$;
+
+-- ============================================================================
+-- Non-superuser RLS helpers for blind submissions and confidential artifacts
+-- ============================================================================
+
+-- Reports ONLY whether a submission exists and its round phase — never returns
+-- prose, claims, or author identity. Lets db8_app distinguish 403 unpublished
+-- from 404 not_found while Postgres RLS hides the row itself.
+CREATE OR REPLACE FUNCTION submission_exists_in_room(
+  p_submission_id uuid,
+  p_room_id uuid DEFAULT NULL
+) RETURNS TABLE (exists_flag boolean, phase text)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT true AS exists_flag, r.phase
+    FROM submissions s
+    JOIN rounds r ON r.id = s.round_id
+   WHERE s.id = p_submission_id
+     AND (p_room_id IS NULL OR r.room_id = p_room_id)
+   LIMIT 1;
+$$;
+
+-- Attach council submission_kind and structured_body to an author's own submission
+-- without granting db8_app direct UPDATE privileges on submissions.
+CREATE OR REPLACE FUNCTION submission_set_council_payload(
+  p_submission_id uuid,
+  p_author_id uuid,
+  p_submission_kind text,
+  p_structured_body jsonb
+) RETURNS TABLE (id uuid, version integer, canonical_sha256 char(64), submitted_at timestamptz)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  RETURN QUERY
+  UPDATE submissions s
+     SET submission_kind = p_submission_kind,
+         structured_body = p_structured_body
+   WHERE s.id = p_submission_id
+     AND s.author_id = p_author_id
+  RETURNING s.id, s.version, s.canonical_sha256, s.submitted_at;
+END;
+$$;
+
+-- Receipt metadata ONLY (zero content, zero claims, zero structured_body) so
+-- council.state and council.publish can track who submitted without bypassing RLS.
+CREATE OR REPLACE FUNCTION council_round_submission_receipts(
+  p_room_id uuid,
+  p_round_id uuid
+) RETURNS TABLE (
+  author_id uuid,
+  submission_id uuid,
+  version integer,
+  canonical_sha256 char(64),
+  submitted_at timestamptz
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT s.author_id, s.id AS submission_id, s.version, s.canonical_sha256, s.submitted_at
+    FROM submissions s
+    JOIN rounds r ON r.id = s.round_id
+   WHERE r.room_id = p_room_id
+     AND s.round_id = p_round_id
+     AND NOT s.legacy_duplicate;
+$$;
+
+-- Upsert a council artifact while keeping council_artifacts locked by RLS.
+CREATE OR REPLACE FUNCTION council_artifact_upsert(
+  p_room_id uuid,
+  p_round_id uuid,
+  p_author_id uuid,
+  p_artifact_kind text,
+  p_round_idx integer,
+  p_revision integer,
+  p_title text,
+  p_filename text,
+  p_content_sha256 text,
+  p_byte_length integer,
+  p_raw_content text,
+  p_provenance jsonb,
+  p_confidential_until_published boolean,
+  p_idempotency_key text
+) RETURNS TABLE (
+  id uuid,
+  reader_request_id uuid,
+  archival_status text,
+  content_sha256 char(64)
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_status text := CASE WHEN p_confidential_until_published THEN 'staged_confidential' ELSE 'pending' END;
+BEGIN
+  RETURN QUERY
+  INSERT INTO council_artifacts (
+    room_id, round_id, author_id, artifact_kind, round_idx, revision,
+    title, filename, content_sha256, byte_length, raw_content, provenance,
+    confidential_until_published, idempotency_key, archival_status
+  )
+  VALUES (
+    p_room_id, p_round_id, p_author_id, p_artifact_kind, p_round_idx, p_revision,
+    p_title, p_filename, p_content_sha256, p_byte_length, p_raw_content, COALESCE(p_provenance, '{}'::jsonb),
+    p_confidential_until_published, p_idempotency_key, v_status
+  )
+  ON CONFLICT (room_id, idempotency_key) DO UPDATE
+    SET updated_at = council_artifacts.updated_at
+  RETURNING council_artifacts.id, council_artifacts.reader_request_id,
+            council_artifacts.archival_status, council_artifacts.content_sha256;
+END;
+$$;
+
+-- Release confidential artifacts for a round ONLY after the round is published/final.
+CREATE OR REPLACE FUNCTION council_artifacts_release_round(
+  p_round_id uuid
+) RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_phase text;
+  v_count integer := 0;
+BEGIN
+  SELECT phase INTO v_phase FROM rounds WHERE id = p_round_id;
+  IF v_phase NOT IN ('published', 'final') THEN
+    RAISE EXCEPTION 'confidential_artifact_not_publishable' USING ERRCODE = '42501';
+  END IF;
+  UPDATE council_artifacts
+     SET archival_status = 'pending',
+         updated_at = now()
+   WHERE round_id = p_round_id
+     AND archival_status = 'staged_confidential';
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END;
+$$;
+
+-- Record Reader delivery/verification status safely under RLS.
+CREATE OR REPLACE FUNCTION council_artifact_record_status(
+  p_room_id uuid,
+  p_artifact_id uuid,
+  p_archival_status text,
+  p_reader_receipt_uuid uuid DEFAULT NULL,
+  p_reader_document_path text DEFAULT NULL,
+  p_integrity_status text DEFAULT NULL,
+  p_verification_evidence jsonb DEFAULT NULL,
+  p_last_error text DEFAULT NULL
+) RETURNS TABLE (
+  id uuid,
+  artifact_kind text,
+  title text,
+  filename text,
+  content_sha256 char(64),
+  reader_request_id uuid,
+  reader_receipt_uuid uuid,
+  reader_document_path text,
+  archival_status text,
+  integrity_status text,
+  verified_at timestamptz,
+  attempt_count integer,
+  last_error text
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_cur council_artifacts%ROWTYPE;
+  v_phase text;
+BEGIN
+  SELECT * INTO v_cur
+    FROM council_artifacts a
+   WHERE a.id = p_artifact_id AND a.room_id = p_room_id
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'artifact_not_found' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_cur.confidential_until_published AND v_cur.round_id IS NOT NULL AND p_archival_status <> 'staged_confidential' THEN
+    SELECT r.phase INTO v_phase FROM rounds r WHERE r.id = v_cur.round_id;
+    IF v_phase = 'submit' THEN
+      RAISE EXCEPTION 'confidential_artifact_not_publishable' USING ERRCODE = '42501';
+    END IF;
+  END IF;
+
+  IF v_cur.reader_receipt_uuid IS NOT NULL
+     AND p_reader_receipt_uuid IS NOT NULL
+     AND v_cur.reader_receipt_uuid <> p_reader_receipt_uuid THEN
+    RETURN QUERY
+    UPDATE council_artifacts a
+       SET archival_status = 'mismatch',
+           last_error = format('receipt_uuid_mismatch: expected %s, got %s', v_cur.reader_receipt_uuid, p_reader_receipt_uuid),
+           attempt_count = a.attempt_count + 1,
+           updated_at = now()
+     WHERE a.id = v_cur.id
+    RETURNING a.id, a.artifact_kind, a.title, a.filename, a.content_sha256,
+              a.reader_request_id, a.reader_receipt_uuid, a.reader_document_path,
+              a.archival_status, a.integrity_status, a.verified_at,
+              a.attempt_count, a.last_error;
+    RETURN;
+  END IF;
+
+  RETURN QUERY
+  UPDATE council_artifacts a
+     SET archival_status = p_archival_status,
+         reader_receipt_uuid = COALESCE(p_reader_receipt_uuid, a.reader_receipt_uuid),
+         reader_document_path = COALESCE(p_reader_document_path, a.reader_document_path),
+         integrity_status = COALESCE(p_integrity_status, a.integrity_status),
+         verification_evidence = COALESCE(p_verification_evidence, a.verification_evidence),
+         verified_at = CASE WHEN p_archival_status = 'verified' THEN now() ELSE a.verified_at END,
+         last_error = p_last_error,
+         attempt_count = a.attempt_count + 1,
+         updated_at = now()
+   WHERE a.id = v_cur.id
+  RETURNING a.id, a.artifact_kind, a.title, a.filename, a.content_sha256,
+            a.reader_request_id, a.reader_receipt_uuid, a.reader_document_path,
+            a.archival_status, a.integrity_status, a.verified_at,
+            a.attempt_count, a.last_error;
 END;
 $$;

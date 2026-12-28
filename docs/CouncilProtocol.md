@@ -27,12 +27,12 @@ docker compose up -d --build
 
 Services started:
 
-| Service   | Role                                                                 | Default port      |
-| --------- | -------------------------------------------------------------------- | ----------------- |
-| `db`      | Postgres 16 with `pgmq` and persistent `db8_pgdata` volume           | `127.0.0.1:54329` |
-| `db-init` | One-shot container applying `scripts/prepare-db.js` after `db` ready | —                 |
-| `api`     | Express RPC server (`server/rpc.js`) with `db8_keys` volume          | `127.0.0.1:3000`  |
-| `watcher` | Round publisher and Ed25519 journal signer (`server/watcher.js`)     | —                 |
+| Service   | Role                                                                                       | Default port      |
+| --------- | ------------------------------------------------------------------------------------------ | ----------------- |
+| `db`      | Postgres 16 with `pgmq` and persistent `db8_pgdata` volume                                 | `127.0.0.1:54329` |
+| `db-init` | One-shot superuser container applying `scripts/prepare-db.js` and provisioning `db8_app`   | —                 |
+| `api`     | Express RPC server (`server/rpc.js`) connecting as non-superuser `db8_app` (`NOBYPASSRLS`) | `127.0.0.1:3000`  |
+| `watcher` | Round publisher and Ed25519 journal signer (`server/watcher.js`) connecting as `db8_app`   | —                 |
 
 Verify health:
 
@@ -70,14 +70,21 @@ curl -sf http://127.0.0.1:3000/health
    - Enforces `role === 'judge'` (`403 judge_authority_required`).
    - When a minority demonstrates a fatal flaw, a majority demands immediate adoption, or the round budget is exhausted, `GET /rpc/council.next` emits `escalate_to_judge` and refuses automatic adoption or round-budget overrun.
 
+## Database-Level Row Security (`db8_app`)
+
+- `db-init` connects as `postgres` strictly for schema migrations and provisioning, creating the least-privilege application role `db8_app` (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS`) with password from `DB8_APP_PASSWORD`.
+- Both `api` and `watcher` connect exclusively as `db8_app`. All views run with `security_invoker = true, security_barrier = true`, and sensitive tables (`submissions`, `council_artifacts`, `verification_verdicts`, `final_votes`, `scores`, `admin_audit_log`) enforce `FORCE ROW LEVEL SECURITY`.
+- Direct `SELECT` by `db8_app` on unpublished `submissions` or `staged_confidential` `council_artifacts` returns zero rows unless transaction-local `db8.participant_id` matches the author; direct writes to those tables are denied by Postgres and must pass through `SECURITY DEFINER` RPCs.
+
 ## Reader Confidentiality Trust Assumptions
 
-- Unpublished submissions are never sent to Reader's shared inbox while their round is in `submit`. They remain in Postgres with `archival_status = 'staged_confidential'` and are excluded from `GET /rpc/council.artifacts`.
-- Upon publication (`phase = 'published'`), Postgres transitions those artifacts to `pending`. Only then does `db8 council archive sync` write staging bytes, invoke `reader.py ingest`, capture the receipt UUID, verify `reader.py status <uuid>` reports matching `id` and `integrity: intact`, and persist verification evidence.
-- Trust assumption: competing researchers do not hold direct Postgres superuser credentials or host root access to the moderator's staging directory.
+- Unpublished submissions are never sent to Reader's shared inbox while their round is in `submit`. They remain in Postgres with `archival_status = 'staged_confidential'` and are hidden at the database layer by RLS as well as excluded from `GET /rpc/council.artifacts`.
+- Upon publication (`phase = 'published'`), Postgres transitions those artifacts to `pending` via `council_artifacts_release_round`. Only then does `db8 council archive sync` write staging bytes, invoke `reader.py ingest`, capture the receipt UUID, verify `reader.py status <uuid>` reports matching `id` and `integrity: intact`, and persist verification evidence.
+- Trust assumption: competing researchers do not hold Postgres superuser credentials (`postgres`) or host root access to the moderator's staging directory.
 
 ## Evidence in the Test Suite
 
 - `server/test/hardening.council.prereqs.test.js` — EdDSA JWTs, actor mismatch, unpublished submission denial, journal core-hash binding and pinned `--pubkey`, fail-closed reads.
+- `server/test/rls.enforcement.test.js` — non-superuser `db8_app` role (`NOSUPERUSER NOBYPASSRLS`), `FORCE ROW LEVEL SECURITY`, `security_invoker` views, DB-level blind submission & confidential artifact isolation, direct write denial, full HTTP council lifecycle and `watcher` tick under `db8_app`.
 - `server/test/council.protocol.test.js` — packet freeze immutability, confidentiality, early and deadline publication, missing participants, duplicate handling, claim-path cross-exam validation, minority fatal-flaw escalation, moderator non-voting, round-budget enforcement, prompt-injection isolation, synthesis, and sole judge authority.
 - `server/test/council.integrations.test.js` — Rex discovery, rename handling, disconnect detection, crash-safe duplicate suppression, Reader upload-failure retention, unverified-UUID pending state, mismatched-UUID rejection, intact verification, confidential deferral, and `db8 council` CLI end-to-end.

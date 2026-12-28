@@ -144,21 +144,13 @@ export class CouncilService {
   ) {
     const contentSha256 = sha256Hex(rawContent);
     const byteLength = Buffer.byteLength(rawContent, 'utf8');
-    const initialStatus = confidentialUntilPublished ? 'staged_confidential' : 'pending';
     const r = await client.query(
-      `INSERT INTO council_artifacts (
-         room_id, round_id, author_id, artifact_kind, round_idx, revision,
-         title, filename, content_sha256, byte_length, raw_content, provenance,
-         confidential_until_published, idempotency_key, archival_status
-       )
-       VALUES (
-         $1::uuid, $2::uuid, $3::uuid, $4::text, $5::int, $6::int,
-         $7::text, $8::text, $9::text, $10::int, $11::text, $12::jsonb,
-         $13::boolean, $14::text, $15::text
-       )
-       ON CONFLICT (room_id, idempotency_key) DO UPDATE
-         SET updated_at = council_artifacts.updated_at
-       RETURNING id, reader_request_id, archival_status, content_sha256`,
+      `SELECT id, reader_request_id, archival_status, content_sha256
+         FROM council_artifact_upsert(
+           $1::uuid, $2::uuid, $3::uuid, $4::text, $5::int, $6::int,
+           $7::text, $8::text, $9::text, $10::int, $11::text, $12::jsonb,
+           $13::boolean, $14::text
+         )`,
       [
         roomId,
         roundId,
@@ -173,8 +165,7 @@ export class CouncilService {
         rawContent,
         JSON.stringify(provenance),
         confidentialUntilPublished,
-        idempotencyKey,
-        initialStatus
+        idempotencyKey
       ]
     );
     return r.rows[0];
@@ -534,6 +525,17 @@ export class CouncilService {
         );
         const target = targetRes.rows[0];
         if (!target) {
+          const existsRes = await client.query(
+            'SELECT exists_flag, phase FROM submission_exists_in_room($1::uuid, $2::uuid)',
+            [ref.submission_id, input.room_id]
+          );
+          if (existsRes.rows[0]?.exists_flag && existsRes.rows[0]?.phase === 'submit') {
+            throw httpError(
+              403,
+              'unpublished_submission_denied',
+              `claim_references[${i}] references an unpublished submission`
+            );
+          }
           throw httpError(
             400,
             'claim_reference_not_found',
@@ -621,12 +623,9 @@ export class CouncilService {
       }
 
       const updated = await client.query(
-        `UPDATE submissions
-            SET submission_kind = $2::text,
-                structured_body = $3::jsonb
-          WHERE id = $1::uuid
-          RETURNING id, version, canonical_sha256, submitted_at`,
-        [subId, input.submission_kind, JSON.stringify(input.structured_body)]
+        `SELECT id, version, canonical_sha256, submitted_at
+           FROM submission_set_council_payload($1::uuid, $2::uuid, $3::text, $4::jsonb)`,
+        [subId, input.author_id, input.submission_kind, JSON.stringify(input.structured_body)]
       );
       const row = updated.rows[0];
 
@@ -759,8 +758,8 @@ export class CouncilService {
       const debatersRes = await client.query(
         `SELECT p.id, p.anon_name, p.connection_status,
                 EXISTS (
-                  SELECT 1 FROM submissions s
-                   WHERE s.round_id = $2::uuid AND s.author_id = p.id AND NOT s.legacy_duplicate
+                  SELECT 1 FROM council_round_submission_receipts($1::uuid, $2::uuid) rec
+                   WHERE rec.author_id = p.id
                 ) AS submitted
            FROM participants p
           WHERE p.room_id = $1::uuid AND p.role = 'debater'
@@ -805,14 +804,7 @@ export class CouncilService {
       );
 
       // Release staged confidential artifacts for this round so they can now be archived to Reader
-      await client.query(
-        `UPDATE council_artifacts
-            SET archival_status = 'pending',
-                updated_at = now()
-          WHERE round_id = $1::uuid
-            AND archival_status = 'staged_confidential'`,
-        [round.id]
-      );
+      await client.query('SELECT council_artifacts_release_round($1::uuid)', [round.id]);
 
       // Harvest any fatal flaws / counterexamples and preserve them as explicit artifacts
       const subsRes = await client.query(
@@ -1638,7 +1630,7 @@ export class CouncilService {
       }
     }
 
-    return inTransaction(pool, async (client) => {
+    const row = await inTransaction(pool, async (client) => {
       if (requester) {
         await this._assertRole(client, input.room_id, requester.participant_id, [
           'judge',
@@ -1646,85 +1638,47 @@ export class CouncilService {
           'host'
         ]);
       }
-      const curRes = await client.query(
-        'SELECT * FROM council_artifacts WHERE id = $1::uuid AND room_id = $2::uuid FOR UPDATE',
-        [input.artifact_id, input.room_id]
-      );
-      const cur = curRes.rows[0];
-      if (!cur)
-        throw httpError(404, 'artifact_not_found', `Artifact ${input.artifact_id} not found`);
-
-      // Never allow delivering a confidential artifact whose round is still in submit
-      if (
-        cur.confidential_until_published &&
-        cur.round_id &&
-        input.archival_status !== 'staged_confidential'
-      ) {
-        const r = await client.query('SELECT phase FROM rounds WHERE id = $1::uuid', [
-          cur.round_id
-        ]);
-        if (r.rows[0]?.phase === 'submit') {
+      try {
+        const upd = await client.query(
+          `SELECT id, artifact_kind, title, filename, content_sha256, reader_request_id,
+                  reader_receipt_uuid, reader_document_path, archival_status, integrity_status,
+                  verified_at, attempt_count, last_error
+             FROM council_artifact_record_status(
+               $1::uuid, $2::uuid, $3::text, $4::uuid, $5::text, $6::text, $7::jsonb, $8::text
+             )`,
+          [
+            input.room_id,
+            input.artifact_id,
+            input.archival_status,
+            input.reader_receipt_uuid ?? null,
+            input.reader_document_path ?? null,
+            input.integrity_status ?? null,
+            input.verification_evidence ? JSON.stringify(input.verification_evidence) : null,
+            input.last_error ?? null
+          ]
+        );
+        return upd.rows[0];
+      } catch (e) {
+        const msg = e?.message || String(e);
+        if (msg === 'artifact_not_found') {
+          throw httpError(404, 'artifact_not_found', `Artifact ${input.artifact_id} not found`);
+        }
+        if (msg === 'confidential_artifact_not_publishable') {
           throw httpError(
             403,
             'confidential_artifact_not_publishable',
             'Unpublished confidential submissions cannot be delivered to Reader inbox before round publication.'
           );
         }
+        throw databaseFailure(e);
       }
-
-      // Enforce receipt UUID match when an earlier receipt UUID was already captured
-      if (
-        cur.reader_receipt_uuid &&
-        input.reader_receipt_uuid &&
-        cur.reader_receipt_uuid !== input.reader_receipt_uuid
-      ) {
-        await client.query(
-          `UPDATE council_artifacts
-              SET archival_status = 'mismatch',
-                  last_error = $2::text,
-                  attempt_count = attempt_count + 1,
-                  updated_at = now()
-            WHERE id = $1::uuid`,
-          [
-            cur.id,
-            `receipt_uuid_mismatch: expected ${cur.reader_receipt_uuid}, got ${input.reader_receipt_uuid}`
-          ]
-        );
-        throw httpError(
-          409,
-          'receipt_uuid_mismatch',
-          `Receipt UUID mismatch: expected ${cur.reader_receipt_uuid}, got ${input.reader_receipt_uuid}`
-        );
-      }
-
-      const upd = await client.query(
-        `UPDATE council_artifacts
-            SET archival_status = $2::text,
-                reader_receipt_uuid = COALESCE($3::uuid, reader_receipt_uuid),
-                reader_document_path = COALESCE($4::text, reader_document_path),
-                integrity_status = COALESCE($5::text, integrity_status),
-                verification_evidence = COALESCE($6::jsonb, verification_evidence),
-                verified_at = CASE WHEN $2::text = 'verified' THEN now() ELSE verified_at END,
-                last_error = $7::text,
-                attempt_count = attempt_count + 1,
-                updated_at = now()
-          WHERE id = $1::uuid
-          RETURNING id, artifact_kind, title, filename, content_sha256, reader_request_id,
-                    reader_receipt_uuid, reader_document_path, archival_status, integrity_status,
-                    verified_at, attempt_count, last_error`,
-        [
-          cur.id,
-          input.archival_status,
-          input.reader_receipt_uuid ?? null,
-          input.reader_document_path ?? null,
-          input.integrity_status ?? null,
-          input.verification_evidence ? JSON.stringify(input.verification_evidence) : null,
-          input.last_error ?? null
-        ]
-      );
-
-      return upd.rows[0];
     });
+
+    if (input.archival_status !== 'mismatch' && row?.archival_status === 'mismatch') {
+      throw httpError(409, 'receipt_uuid_mismatch', row.last_error || 'Receipt UUID mismatch');
+    }
+
+    return row;
   }
 
   /**
@@ -1934,19 +1888,30 @@ export class CouncilService {
     }));
     const currentRound = rounds.at(-1) || null;
 
-    // Separate published submissions (full verbatim) from unpublished receipts (metadata only!)
+    // Separate published submissions (full verbatim) from unpublished receipts (metadata only!).
+    // Under non-superuser db8_app RLS, submissionsRes only returns published/final rows;
+    // council_round_submission_receipts returns receipt metadata only (zero prose/claims).
     const publishedSubmissions = [];
     const currentRoundReceipts = new Map();
-    for (const s of submissionsRes.rows) {
-      if (currentRound && s.round_id === currentRound.round_id) {
-        currentRoundReceipts.set(s.author_id, {
+    if (currentRound) {
+      const receiptsRes = await queryOrUnavailable(
+        pool,
+        `SELECT author_id, submission_id, version, canonical_sha256, submitted_at
+           FROM council_round_submission_receipts($1::uuid, $2::uuid)`,
+        [roomId, currentRound.round_id],
+        { wrote: false }
+      );
+      for (const rec of receiptsRes.rows) {
+        currentRoundReceipts.set(rec.author_id, {
           submitted: true,
-          submission_id: s.submission_id,
-          version: s.version,
-          canonical_sha256: s.canonical_sha256,
-          submitted_at: s.submitted_at
+          submission_id: rec.submission_id,
+          version: rec.version,
+          canonical_sha256: rec.canonical_sha256,
+          submitted_at: rec.submitted_at
         });
       }
+    }
+    for (const s of submissionsRes.rows) {
       if (s.phase === 'published' || s.phase === 'final') {
         publishedSubmissions.push({
           submission_id: s.submission_id,

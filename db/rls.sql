@@ -38,14 +38,14 @@ alter table if exists council_artifacts force row level security;
 
 -- Minimal read policy on submissions:
 --  - During 'submit': only the author can read their own row
---  - After 'published': anyone can read (researchers, spectators); fine-grained room scoping can arrive later
+--  - After 'published' or 'final': anyone can read (researchers, spectators)
 drop policy if exists submissions_read_policy on submissions;
 create policy submissions_read_policy on submissions
 for select
 using (
   (
     exists (
-      select 1 from rounds r where r.id = submissions.round_id and r.phase = 'published'
+      select 1 from rounds r where r.id = submissions.round_id and r.phase in ('published', 'final')
     )
   )
   or
@@ -312,6 +312,99 @@ create policy council_events_read_policy on council_events for select using (tru
 
 drop policy if exists council_dispatches_read_policy on council_dispatches;
 create policy council_dispatches_read_policy on council_dispatches for select using (true);
+
+-- ============================================================================
+-- Non-superuser application role (db8_app) with NOBYPASSRLS (#208)
+-- ============================================================================
+-- The API and watcher connect as db8_app (never postgres superuser) so Postgres
+-- enforces FORCE ROW LEVEL SECURITY on submissions, council_artifacts,
+-- verification_verdicts, final_votes, scores, and admin_audit_log directly.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'db8_app') THEN
+    CREATE ROLE db8_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+  ELSE
+    ALTER ROLE db8_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+  END IF;
+END $$;
+
+-- Non-confidential coordination tables permit db8_app write operations via RLS policies
+drop policy if exists rooms_app_write_policy on rooms;
+create policy rooms_app_write_policy on rooms for all to db8_app using (true) with check (true);
+
+drop policy if exists rounds_app_write_policy on rounds;
+create policy rounds_app_write_policy on rounds for all to db8_app using (true) with check (true);
+
+drop policy if exists participants_app_write_policy on participants;
+create policy participants_app_write_policy on participants for all to db8_app using (true) with check (true);
+
+drop policy if exists council_packets_app_write_policy on council_packets;
+create policy council_packets_app_write_policy on council_packets for all to db8_app using (true) with check (true);
+
+drop policy if exists council_syntheses_app_write_policy on council_syntheses;
+create policy council_syntheses_app_write_policy on council_syntheses for all to db8_app using (true) with check (true);
+
+drop policy if exists council_decisions_app_write_policy on council_decisions;
+create policy council_decisions_app_write_policy on council_decisions for all to db8_app using (true) with check (true);
+
+drop policy if exists council_events_app_write_policy on council_events;
+create policy council_events_app_write_policy on council_events for all to db8_app using (true) with check (true);
+
+drop policy if exists council_dispatches_app_write_policy on council_dispatches;
+create policy council_dispatches_app_write_policy on council_dispatches for all to db8_app using (true) with check (true);
+
+-- Least-privilege grants for db8_app
+GRANT USAGE ON SCHEMA public TO db8_app;
+
+-- Read-only on RLS-protected sensitive tables (writes MUST go through SECURITY DEFINER RPCs)
+GRANT SELECT ON
+  submissions,
+  submission_flags,
+  votes,
+  final_votes,
+  verification_verdicts,
+  scores,
+  reputation,
+  reputation_tag,
+  research_cache,
+  research_usage,
+  journals,
+  council_artifacts
+TO db8_app;
+
+-- Read/write on non-confidential coordination tables + event sequence
+GRANT SELECT, INSERT, UPDATE ON
+  rooms,
+  rounds,
+  participants,
+  council_packets,
+  council_syntheses,
+  council_decisions,
+  council_events,
+  council_dispatches
+TO db8_app;
+
+GRANT USAGE, SELECT ON SEQUENCE council_events_seq_seq TO db8_app;
+
+-- Read access to all security_invoker views
+GRANT SELECT ON
+  view_current_round,
+  view_continue_tally,
+  submissions_view,
+  votes_view,
+  participants_view,
+  rooms_view,
+  rounds_view,
+  submissions_with_flags_view,
+  view_final_tally,
+  verification_verdicts_view,
+  view_score_aggregates,
+  view_unsigned_published_rounds
+TO db8_app;
+
+-- Execute access on application RPC functions
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO db8_app;
+REVOKE EXECUTE ON FUNCTION scores_upgrade_unique_key() FROM db8_app;
 
 -- Performance note: submissions_read_policy references rounds(id, phase).
 -- Ensure an index exists on rounds to support this predicate. Consider materializing

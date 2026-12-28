@@ -5,6 +5,7 @@ import { validateTerm } from '../claims/terms.js';
 import {
   DatabaseUnavailableError,
   databaseFailure,
+  inTransaction,
   queryOrUnavailable
 } from '../database-unavailable.js';
 
@@ -240,54 +241,77 @@ export class SubmissionService {
    */
   async getById({ submissionId, roomId, requester }) {
     if (this.db) {
-      const r = await queryOrUnavailable(
-        this.db,
-        `SELECT s.id,
-                r.room_id,
-                s.round_id,
-                r.idx AS round_idx,
-                r.phase,
-                s.author_id,
-                p.anon_name AS author_anon_name,
-                s.content,
-                s.claims,
-                s.citations,
-                s.canonical_sha256,
-                s.version,
-                s.submitted_at
-           FROM submissions s
-           JOIN rounds r ON r.id = s.round_id
-           JOIN participants p ON p.id = s.author_id
-          WHERE s.id = $1::uuid
-            AND ($2::uuid IS NULL OR r.room_id = $2::uuid)
-          LIMIT 1`,
-        [submissionId, roomId || null],
-        { wrote: false }
-      );
-      const row = r.rows[0];
-      if (!row) return null;
-      if (row.phase === 'submit') {
-        const isAuthor =
-          requester &&
-          requester.participant_id === row.author_id &&
-          requester.room_id === row.room_id;
-        if (!isAuthor) throw new Error('unpublished_submission_denied');
-      }
-      return {
-        submission_id: row.id,
-        room_id: row.room_id,
-        round_id: row.round_id,
-        round_idx: row.round_idx,
-        phase: row.phase,
-        author_id: row.author_id,
-        author_anon_name: row.author_anon_name,
-        content: row.content,
-        claims: row.claims,
-        citations: row.citations,
-        canonical_sha256: row.canonical_sha256,
-        version: row.version,
-        submitted_at: row.submitted_at
-      };
+      return inTransaction(this.db, async (client) => {
+        // Set transaction-local db8.participant_id so Postgres RLS enforces
+        // submissions_read_policy directly at the database layer (#208).
+        await client.query("SELECT set_config('db8.participant_id', $1, true)", [
+          requester?.participant_id || ''
+        ]);
+        const r = await client.query(
+          `SELECT s.id,
+                  r.room_id,
+                  s.round_id,
+                  r.idx AS round_idx,
+                  r.phase,
+                  s.author_id,
+                  p.anon_name AS author_anon_name,
+                  s.content,
+                  s.claims,
+                  s.citations,
+                  s.canonical_sha256,
+                  s.version,
+                  s.submitted_at
+             FROM submissions s
+             JOIN rounds r ON r.id = s.round_id
+             JOIN participants p ON p.id = s.author_id
+            WHERE s.id = $1::uuid
+              AND ($2::uuid IS NULL OR r.room_id = $2::uuid)
+            LIMIT 1`,
+          [submissionId, roomId || null]
+        );
+        const row = r.rows[0];
+        if (!row) {
+          // RLS hid the row (or it does not exist). Query minimal SECURITY DEFINER
+          // metadata (zero prose/author) to return 403 unpublished vs 404 not_found.
+          const ex = await client.query(
+            'SELECT exists_flag, phase FROM submission_exists_in_room($1::uuid, $2::uuid)',
+            [submissionId, roomId || null]
+          );
+          if (ex.rows[0]?.exists_flag && ex.rows[0]?.phase === 'submit') {
+            throw Object.assign(new Error('unpublished_submission_denied'), {
+              isDomainError: true
+            });
+          }
+          return null;
+        }
+        // Defense-in-depth when connected as superuser (e.g. legacy test pools)
+        if (row.phase === 'submit') {
+          const isAuthor =
+            requester &&
+            requester.participant_id === row.author_id &&
+            requester.room_id === row.room_id;
+          if (!isAuthor) {
+            throw Object.assign(new Error('unpublished_submission_denied'), {
+              isDomainError: true
+            });
+          }
+        }
+        return {
+          submission_id: row.id,
+          room_id: row.room_id,
+          round_id: row.round_id,
+          round_idx: row.round_idx,
+          phase: row.phase,
+          author_id: row.author_id,
+          author_anon_name: row.author_anon_name,
+          content: row.content,
+          claims: row.claims,
+          citations: row.citations,
+          canonical_sha256: row.canonical_sha256,
+          version: row.version,
+          submitted_at: row.submitted_at
+        };
+      });
     }
 
     const indexed = this.memSubmissionIndex.get(submissionId);
