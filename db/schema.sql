@@ -29,8 +29,13 @@ CREATE TABLE IF NOT EXISTS rounds (
   submit_deadline_unix      bigint      NOT NULL DEFAULT 0,
   published_at_unix         bigint,
   continue_vote_close_unix  bigint,
+  round_kind                text        NOT NULL DEFAULT 'standard',
+  missing_participants      jsonb       NOT NULL DEFAULT '[]'::jsonb,
   UNIQUE (room_id, idx)
 );
+
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS round_kind text NOT NULL DEFAULT 'standard';
+ALTER TABLE rounds ADD COLUMN IF NOT EXISTS missing_participants jsonb NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_rounds_room_idx ON rounds (room_id, idx DESC);
 -- Support RLS policy predicate on rounds(id, phase)
@@ -38,15 +43,50 @@ CREATE INDEX IF NOT EXISTS idx_rounds_id_phase ON rounds (id, phase);
 
 -- Participants: seeded roster for each room; referenced by submissions and votes
 CREATE TABLE IF NOT EXISTS participants (
-  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  room_id          uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
-  anon_name        text        NOT NULL,
-  role             text        NOT NULL DEFAULT 'debater' CHECK (role IN ('debater','host','judge')),
-  jwt_sub          text,
-  ssh_fingerprint  text,
-  created_at       timestamptz NOT NULL DEFAULT now(),
+  id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_id            uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  anon_name          text        NOT NULL,
+  role               text        NOT NULL DEFAULT 'debater' CHECK (role IN ('debater','host','judge','moderator')),
+  jwt_sub            text,
+  ssh_fingerprint    text,
+  display_name       text,
+  rex_session_id     text,
+  rex_window_id      text,
+  rex_pane_id        text,
+  rex_label          text,
+  connection_status  text        NOT NULL DEFAULT 'active',
+  status_reason      text,
+  last_seen_at       timestamptz,
+  last_ack_at        timestamptz,
+  created_at         timestamptz NOT NULL DEFAULT now(),
   UNIQUE (room_id, anon_name)
 );
+
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS display_name text;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS rex_session_id text;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS rex_window_id text;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS rex_pane_id text;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS rex_label text;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS connection_status text NOT NULL DEFAULT 'active';
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS status_reason text;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS last_seen_at timestamptz;
+ALTER TABLE participants ADD COLUMN IF NOT EXISTS last_ack_at timestamptz;
+
+-- Upgrade existing role check constraint to permit 'moderator' alongside debater/host/judge
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'participants'::regclass
+       AND conname = 'participants_role_check'
+       AND pg_get_constraintdef(oid) NOT LIKE '%moderator%'
+  ) THEN
+    ALTER TABLE participants DROP CONSTRAINT participants_role_check;
+    ALTER TABLE participants
+      ADD CONSTRAINT participants_role_check
+      CHECK (role IN ('debater','host','judge','moderator'));
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS idx_participants_room ON participants (room_id);
 
@@ -92,6 +132,8 @@ CREATE TABLE IF NOT EXISTS submissions (
 
 ALTER TABLE submissions ADD COLUMN IF NOT EXISTS version integer NOT NULL DEFAULT 1;
 ALTER TABLE submissions ADD COLUMN IF NOT EXISTS legacy_duplicate boolean NOT NULL DEFAULT false;
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS submission_kind text NOT NULL DEFAULT 'standard';
+ALTER TABLE submissions ADD COLUMN IF NOT EXISTS structured_body jsonb;
 
 -- Every nonce a submission was stored under. A retry of a superseded nonce is
 -- recognised and refused instead of overwriting the newer document (#237).
@@ -542,6 +584,157 @@ CREATE TABLE IF NOT EXISTS orchestrator_heartbeat (
   id            text        PRIMARY KEY,
   last_seen_at  timestamptz NOT NULL DEFAULT now()
 );
+
+-- ============================================================================
+-- Autonomous Research Council tables (single source of truth in Postgres)
+-- ============================================================================
+
+-- Frozen common research packet per council room (immutable once inserted)
+CREATE TABLE IF NOT EXISTS council_packets (
+  room_id          uuid        PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+  research_question text       NOT NULL,
+  packet_text      text        NOT NULL,
+  content_sha256   char(64)    NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  source_revisions jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  frozen_by        uuid        REFERENCES participants(id) ON DELETE SET NULL,
+  frozen_at        timestamptz NOT NULL DEFAULT now()
+);
+
+-- Candidate synthesis designs preserving surviving arguments, rejected alternatives,
+-- minority opinions, unresolved disagreements, supporting evidence, and provenance.
+CREATE TABLE IF NOT EXISTS council_syntheses (
+  id                        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_id                   uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  round_id                  uuid        NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+  author_id                 uuid        NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+  revision                  integer     NOT NULL DEFAULT 1,
+  candidate_design          text        NOT NULL,
+  surviving_arguments       jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  rejected_alternatives     jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  minority_opinions         jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  unresolved_disagreements  jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  supporting_evidence       jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  provenance                jsonb       NOT NULL DEFAULT '{}'::jsonb,
+  content_sha256            char(64)    NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  client_nonce              text        NOT NULL,
+  created_at                timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (room_id, client_nonce)
+);
+
+CREATE INDEX IF NOT EXISTS idx_council_syntheses_room ON council_syntheses (room_id, revision DESC);
+
+-- Presiding judge (James) sole final decisions, rulings, and round budget extensions
+CREATE TABLE IF NOT EXISTS council_decisions (
+  id                        uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_id                   uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  round_id                  uuid        REFERENCES rounds(id) ON DELETE CASCADE,
+  judge_id                  uuid        NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+  decision_kind             text        NOT NULL CHECK (
+    decision_kind IN ('ruling','budget_extension','final_adoption','escalation_resolution')
+  ),
+  summary                   text        NOT NULL,
+  ruling                    text        NOT NULL,
+  extra_rounds              integer     NOT NULL DEFAULT 0 CHECK (extra_rounds >= 0 AND extra_rounds <= 10),
+  rejected_alternatives     jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  minority_opinions         jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  unresolved_disagreements  jsonb       NOT NULL DEFAULT '[]'::jsonb,
+  provenance                jsonb       NOT NULL DEFAULT '{}'::jsonb,
+  content_sha256            char(64)    NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  client_nonce              text        NOT NULL,
+  created_at                timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (room_id, client_nonce)
+);
+
+CREATE INDEX IF NOT EXISTS idx_council_decisions_room ON council_decisions (room_id, created_at DESC);
+
+-- Durable append-only council event log for deterministic crash/context-loss recovery
+CREATE TABLE IF NOT EXISTS council_events (
+  seq              bigserial   PRIMARY KEY,
+  room_id          uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  round_id         uuid        REFERENCES rounds(id) ON DELETE CASCADE,
+  event_type       text        NOT NULL,
+  actor_id         uuid        REFERENCES participants(id) ON DELETE SET NULL,
+  idempotency_key  text        NOT NULL,
+  payload          jsonb       NOT NULL DEFAULT '{}'::jsonb,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (room_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_council_events_room_seq ON council_events (room_id, seq ASC);
+
+-- Durable Rex dispatch and participant acknowledgment ledger
+CREATE TABLE IF NOT EXISTS council_dispatches (
+  id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_id          uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  round_id         uuid        REFERENCES rounds(id) ON DELETE CASCADE,
+  participant_id   uuid        NOT NULL REFERENCES participants(id) ON DELETE CASCADE,
+  dispatch_kind    text        NOT NULL,
+  idempotency_key  text        NOT NULL,
+  rex_session_id   text,
+  rex_pane_id      text,
+  payload_sha256   char(64)    CHECK (payload_sha256 IS NULL OR payload_sha256 ~ '^[0-9a-f]{64}$'),
+  status           text        NOT NULL DEFAULT 'pending' CHECK (
+    status IN ('pending','sent','acknowledged','failed','disconnected')
+  ),
+  attempts         integer     NOT NULL DEFAULT 0,
+  last_error       text,
+  acknowledged_at  timestamptz,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  updated_at       timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (room_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_council_dispatches_room ON council_dispatches (room_id, participant_id);
+
+-- Durable Reader archival ledger preserving original bytes, digests, and verified receipts
+CREATE TABLE IF NOT EXISTS council_artifacts (
+  id                          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  room_id                     uuid        NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+  round_id                    uuid        REFERENCES rounds(id) ON DELETE CASCADE,
+  author_id                   uuid        REFERENCES participants(id) ON DELETE SET NULL,
+  artifact_kind               text        NOT NULL CHECK (
+    artifact_kind IN (
+      'research_packet',
+      'submission',
+      'revision',
+      'rebuttal',
+      'counterexample',
+      'research_report',
+      'supporting_evidence',
+      'decision_record',
+      'minority_opinion',
+      'synthesis_intermediate',
+      'final_design',
+      'round_journal'
+    )
+  ),
+  round_idx                   integer     NOT NULL DEFAULT 0,
+  revision                    integer     NOT NULL DEFAULT 1,
+  title                       text        NOT NULL,
+  filename                    text        NOT NULL,
+  content_sha256              char(64)    NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{64}$'),
+  byte_length                 integer     NOT NULL DEFAULT 0,
+  raw_content                 text        NOT NULL,
+  provenance                  jsonb       NOT NULL DEFAULT '{}'::jsonb,
+  confidential_until_published boolean    NOT NULL DEFAULT false,
+  idempotency_key             text        NOT NULL,
+  reader_request_id           uuid        NOT NULL DEFAULT gen_random_uuid(),
+  reader_receipt_uuid         uuid,
+  reader_document_path        text,
+  archival_status             text        NOT NULL DEFAULT 'pending' CHECK (
+    archival_status IN ('staged_confidential','pending','uploaded_unverified','verified','failed','mismatch')
+  ),
+  integrity_status            text,
+  verification_evidence       jsonb,
+  verified_at                 timestamptz,
+  attempt_count               integer     NOT NULL DEFAULT 0,
+  last_error                  text,
+  created_at                  timestamptz NOT NULL DEFAULT now(),
+  updated_at                  timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (room_id, idempotency_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_council_artifacts_room_status ON council_artifacts (room_id, archival_status);
 
 -- Initialize DLQ
 SELECT pgmq.create('db8_dlq');

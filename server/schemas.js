@@ -94,7 +94,13 @@ export const RoomConfig = z
       .array(z.string().min(1).max(64))
       .max(32)
       .refine((tags) => new Set(tags).size === tags.length, 'tags must be unique')
-      .optional()
+      .optional(),
+    // Council mode configuration — read by CouncilService and db/rpc.sql.
+    mode: z.enum(['standard', 'council']).optional(),
+    require_auth: z.boolean().optional(),
+    max_rounds: z.number().int().min(1).max(20).optional(),
+    max_content_length: z.number().int().min(4000).max(200000).optional(),
+    max_claims: z.number().int().min(1).max(50).optional()
   })
   .strict();
 

@@ -28,6 +28,13 @@ alter table if exists score_nonces enable row level security;
 alter table if exists score_nonces force row level security;
 alter table if exists research_cache enable row level security;
 alter table if exists research_usage enable row level security;
+alter table if exists council_packets enable row level security;
+alter table if exists council_syntheses enable row level security;
+alter table if exists council_decisions enable row level security;
+alter table if exists council_events enable row level security;
+alter table if exists council_dispatches enable row level security;
+alter table if exists council_artifacts enable row level security;
+alter table if exists council_artifacts force row level security;
 
 -- Minimal read policy on submissions:
 --  - During 'submit': only the author can read their own row
@@ -270,6 +277,41 @@ create policy research_usage_no_write_policy on research_usage
 for all to public
 using (false)
 with check (false);
+
+-- Council artifacts: unpublished confidential artifacts are visible only to their author
+drop policy if exists council_artifacts_read_policy on council_artifacts;
+create policy council_artifacts_read_policy on council_artifacts
+for select to public
+using (
+  (NOT confidential_until_published)
+  or exists (
+    select 1 from rounds r
+     where r.id = council_artifacts.round_id
+       and r.phase in ('published','final')
+  )
+  or council_artifacts.author_id = db8_current_participant_id()
+);
+
+drop policy if exists council_artifacts_no_write_policy on council_artifacts;
+create policy council_artifacts_no_write_policy on council_artifacts
+for all to public
+using (false)
+with check (false);
+
+drop policy if exists council_packets_read_policy on council_packets;
+create policy council_packets_read_policy on council_packets for select using (true);
+
+drop policy if exists council_syntheses_read_policy on council_syntheses;
+create policy council_syntheses_read_policy on council_syntheses for select using (true);
+
+drop policy if exists council_decisions_read_policy on council_decisions;
+create policy council_decisions_read_policy on council_decisions for select using (true);
+
+drop policy if exists council_events_read_policy on council_events;
+create policy council_events_read_policy on council_events for select using (true);
+
+drop policy if exists council_dispatches_read_policy on council_dispatches;
+create policy council_dispatches_read_policy on council_dispatches for select using (true);
 
 -- Performance note: submissions_read_policy references rounds(id, phase).
 -- Ensure an index exists on rounds to support this predicate. Consider materializing
