@@ -196,7 +196,18 @@
     "tablename",
     "modelcontextprotocol",
     "pgdata",
-    "qwen"
+    "qwen",
+    "NOSUPERUSER",
+    "NOBYPASSRLS",
+    "NOCREATEDB",
+    "NOCREATEROLE",
+    "rolname",
+    "rolsuper",
+    "rolcreatedb",
+    "rolcreaterole",
+    "relname",
+    "relforcerowsecurity",
+    "reloptions"
   ],
   "ignoreWords": ["frontmatter", "Frontmatter"]
 }

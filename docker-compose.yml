@@ -24,6 +24,7 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://postgres:${DB8_PG_PASSWORD:-test}@db:5432/${DB8_PG_DB:-db8}
+      DB8_APP_PASSWORD: ${DB8_APP_PASSWORD:-db8_app_dev}
     command: ["node", "scripts/prepare-db.js"]
     restart: "no"
 
@@ -38,7 +39,7 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: "3000"
-      DATABASE_URL: postgresql://postgres:${DB8_PG_PASSWORD:-test}@db:5432/${DB8_PG_DB:-db8}
+      DATABASE_URL: postgresql://db8_app:${DB8_APP_PASSWORD:-db8_app_dev}@db:5432/${DB8_PG_DB:-db8}
       CANON_MODE: ${CANON_MODE:-jcs}
       ENFORCE_AUTH: ${ENFORCE_AUTH:-0}
       SIGNING_PRIVATE_KEY_PATH: /var/lib/db8/keys/db8_signing_key
@@ -65,7 +66,7 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: ${NODE_ENV:-production}
-      DATABASE_URL: postgresql://postgres:${DB8_PG_PASSWORD:-test}@db:5432/${DB8_PG_DB:-db8}
+      DATABASE_URL: postgresql://db8_app:${DB8_APP_PASSWORD:-db8_app_dev}@db:5432/${DB8_PG_DB:-db8}
       CANON_MODE: ${CANON_MODE:-jcs}
       SIGNING_PRIVATE_KEY_PATH: /var/lib/db8/keys/db8_signing_key
       SIGNING_PUBLIC_KEY_PATH: /var/lib/db8/keys/db8_signing_key.pub

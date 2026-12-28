@@ -46,6 +46,21 @@ async function main() {
       for (const file of [schemaPath, rpcPath, rlsPath]) {
         if (await fileExists(file)) await applyFile(client, file);
       }
+      // Configure login password for non-superuser db8_app role (#208) using a
+      // parameterized transaction-local GUC so special characters never interpolate.
+      const appPassword = process.env.DB8_APP_PASSWORD || 'db8_app_dev';
+      await client.query("SELECT set_config('db8.init_app_password', $1, true)", [appPassword]);
+      await client.query(
+        `DO $pw$
+         BEGIN
+           IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'db8_app') THEN
+             EXECUTE format(
+               'ALTER ROLE db8_app WITH LOGIN PASSWORD %L',
+               current_setting('db8.init_app_password')
+             );
+           END IF;
+         END $pw$;`
+      );
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
