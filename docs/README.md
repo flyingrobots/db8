@@ -48,6 +48,11 @@ Living specs describing behaviour on `main`.
 
 ## Operate
 
+- [Autonomous Research Council Protocol](CouncilProtocol.md) — council
+  lifecycle, containerized stack, authority boundaries, and confidentiality
+  invariants.
+- [Council Moderator Operating Guide](CouncilModerator.md) — startup,
+  deterministic moderator loop, and crash/disconnect/archival recovery.
 - [Agent Debates over MCP](MCP.md) — seat independently launched LLM agents in
   a room with `bin/db8-mcp.js`.
 - [Ops](Ops.md) — cross-origin access, the dead-letter queue, orchestrator

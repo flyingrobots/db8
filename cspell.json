@@ -194,7 +194,9 @@
     "constraintdef",
     "indexdef",
     "tablename",
-    "modelcontextprotocol"
+    "modelcontextprotocol",
+    "pgdata",
+    "qwen"
   ],
   "ignoreWords": ["frontmatter", "Frontmatter"]
 }
